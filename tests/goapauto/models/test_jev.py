@@ -318,11 +318,48 @@ class TestJevSensor:
             )
 
     def test_api_error_first_call_returns_empty(self, mocker, caplog):
+        # The clock is pinned high so the dead-cache path is deterministic:
+        # with no prior success and a small monotonic clock (fresh runner),
+        # the pinned 0.5.0 quirk routes the failure through the empty-cache
+        # replay path instead -- see
+        # test_api_error_first_call_small_clock_replays_empty.
+        mocker.patch("time.monotonic", return_value=1e6)
+        records = []
         api = mocker.Mock()
         api.system_one.side_effect = TypeSafeError("down")
-        sensor = JevSensor(observe=lambda: {}, questions=sdk_questions(), client=api)
+        sensor = JevSensor(
+            observe=lambda: {},
+            questions=sdk_questions(),
+            client=api,
+            max_stale=30.0,
+            telemetry=records.append,
+        )
         assert sensor.sense() == {}
         assert "returning no updates" in caplog.text
+        assert records[0].stale_cache_hit is False
+
+    def test_api_error_first_call_small_clock_replays_empty(self, mocker, caplog):
+        # Pinned 0.5.0 quirk (do not "fix" without superseding the
+        # behavioral-equivalence contract in test_caching_equivalence.py):
+        # with no prior success the cache anchor is 0.0, so a first failure
+        # on a runner whose time.monotonic() is still below max_stale takes
+        # the replay path and logs "reusing last judgments" for an empty
+        # cache. The served values are still empty, so sense() returns {}
+        # either way -- only the log line and telemetry band differ.
+        mocker.patch("time.monotonic", return_value=5.0)
+        records = []
+        api = mocker.Mock()
+        api.system_one.side_effect = TypeSafeError("down")
+        sensor = JevSensor(
+            observe=lambda: {},
+            questions=sdk_questions(),
+            client=api,
+            max_stale=30.0,
+            telemetry=records.append,
+        )
+        assert sensor.sense() == {}
+        assert "reusing last judgments" in caplog.text
+        assert records[0].stale_cache_hit is True
 
     def test_api_error_reuses_cached(self, mocker, caplog):
         api = mocker.Mock()
