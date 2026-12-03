@@ -7,6 +7,7 @@ from typing import Any
 
 try:
     from typesafe_sdk import (
+        BoxAnswer,
         Choice,
         ChoiceAnswer,
         Noul,
@@ -84,7 +85,7 @@ class FakeTypeSafeClient:
         self.calls.append((state, dict(questions)))
         if self._responder is not None:
             return self._responder(state, questions)
-        built: dict[str, NoulAnswer | ChoiceAnswer | ScoreAnswer] = {}
+        built: dict[str, NoulAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer] = {}
         for name, question in questions.items():
             if name not in self._answers:
                 raise TypeSafeError(
