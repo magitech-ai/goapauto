@@ -13,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 jev = [
-    "typesafe-sdk>=0.7.0",
+    "typesafe-sdk>=0.7.5",
 ]
 
 [build-system]
@@ -35,7 +35,7 @@ dev = [
     "mdformat-mkdocs>=5.1.0",
     "mdformat-front-matters>=2.0.0",
     # Needed to run the Jev test-suite; the published package keeps it optional.
-    "typesafe-sdk>=0.7.0",
+    "typesafe-sdk>=0.7.5",
 ]
 
 [tool.ruff]
