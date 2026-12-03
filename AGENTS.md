@@ -103,3 +103,9 @@ scheduling, and search-tree visualization. Built on Pydantic for validation.
 - `examples/` — runnable usage scripts
 - `.github/workflows/` — CI, docs deploy, release automation
 - `.github/scripts/` — changelog/release-notes generator
+
+## Agent skills
+
+- **Issue tracker**: GitHub Issues via `gh` CLI — see `docs/agents/issue-tracker.md`.
+- **Triage labels**: five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) — see `docs/agents/triage-labels.md`.
+- **Domain docs**: lazy layout (GLOSSARY.md at root, `docs/adr/` per decision) — see `docs/agents/domain.md`.
