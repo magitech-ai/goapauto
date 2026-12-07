@@ -106,6 +106,14 @@ scheduling, and search-tree visualization. Built on Pydantic for validation.
 
 ## Agent skills
 
-- **Issue tracker**: GitHub Issues via `gh` CLI — see `docs/agents/issue-tracker.md`.
-- **Triage labels**: five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) — see `docs/agents/triage-labels.md`.
-- **Domain docs**: lazy layout (GLOSSARY.md at root, `docs/adr/` per decision) — see `docs/agents/domain.md`.
+### Issue tracker
+
+GitHub Issues via `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: `GLOSSARY.md` at root, `docs/adr/` per decision. See `docs/agents/domain.md`.
