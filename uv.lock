@@ -629,7 +629,7 @@ wheels = [
 
 [[package]]
 name = "mdformat-front-matters"
-version = "2.0.0"
+version = "2.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mdformat" },
@@ -637,9 +637,9 @@ dependencies = [
     { name = "ruamel-yaml" },
     { name = "toml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2c/53/008805510d3006d9aec6c602fa40305750cb96daba8ea9abae477149909b/mdformat_front_matters-2.0.0.tar.gz", hash = "sha256:46efabe93707699120c67d4b33b51fdb4cfe0e040acfb0f8212eb33c9a3e8a9a", size = 12576, upload-time = "2025-12-04T11:44:52.265Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6b/de/af4dca5bab816e458e72c20c5f31327be26e8107d5ef765b45d4922e7f6a/mdformat_front_matters-2.2.0.tar.gz", hash = "sha256:85caeeee6b7e8b7bfe050b6062bdc5eee7f6bf174686eb58fb29ed5021b0d1f9", size = 18523, upload-time = "2026-12-02T16:02:39.199Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/05/4c197c000dab41f1f58290221a4c02bd57804ff42e9374d3dd0f5408aa40/mdformat_front_matters-2.0.0-py3-none-any.whl", hash = "sha256:8ea92d23d1e9427fe6548b9044e5fbf7bcf6c217941f1a9442e0efd8b0a76e61", size = 13411, upload-time = "2025-12-04T11:44:51.209Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/00/2da3eebb6e35a50d56a5adbe0142f1ba83012955ba5934d8a822d0150534/mdformat_front_matters-2.2.0-py3-none-any.whl", hash = "sha256:61db60c42447708751e8af1c3a2e55a8fb24627c1ad7094068f7693731e1f28d", size = 16018, upload-time = "2026-12-02T16:02:37.928Z" },
 ]
 
 [[package]]
