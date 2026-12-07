@@ -55,13 +55,10 @@ class TestFunctionActionProvider:
             return [Action(name="arm", preconditions={}, effects={})]
 
         provider = FunctionActionProvider(provide)
-        assert [a.name for a in provider.provide_actions(WorldState())] == [
-            "arm"
+        assert [a.name for a in provider.provide_actions(WorldState())] == ["arm"]
+        assert [a.name for a in provider.provide_actions(WorldState(armed=True))] == [
+            "fight"
         ]
-        assert [
-            a.name
-            for a in provider.provide_actions(WorldState(armed=True))
-        ] == ["fight"]
 
     def test_function_provider_varies_by_goal(self):
         """A function provider returns different actions per goal."""
@@ -92,10 +89,7 @@ class TestFunctionActionProvider:
             )
         ] == ["pickup_key"]
         assert [
-            a.name
-            for a in provider.provide_actions(
-                state, {"door_open": True}
-            )
+            a.name for a in provider.provide_actions(state, {"door_open": True})
         ] == ["open_door"]
 
     def test_function_provider_return_shapes(self):
@@ -119,9 +113,9 @@ class TestFunctionActionProvider:
             ).provide_actions(WorldState())
         ] == ["single"]
         assert (
-            FunctionActionProvider(
-                lambda state, goal=None: None
-            ).provide_actions(WorldState())
+            FunctionActionProvider(lambda state, goal=None: None).provide_actions(
+                WorldState()
+            )
             == []
         )
 
@@ -138,9 +132,9 @@ class TestFunctionActionProvider:
                 lambda state, goal=None: ["not-an-action"]
             ).provide_actions(WorldState())
         with pytest.raises(TypeError):
-            FunctionActionProvider(
-                lambda state, goal=None: 42
-            ).provide_actions(WorldState())
+            FunctionActionProvider(lambda state, goal=None: 42).provide_actions(
+                WorldState()
+            )
 
     def test_function_provider_is_a_protocol_provider(self):
         """FunctionActionProvider satisfies the ActionProvider protocol."""
@@ -149,6 +143,16 @@ class TestFunctionActionProvider:
         assert issubclass(FunctionActionProvider, ActionProvider)
         provider = FunctionActionProvider(lambda state, goal=None: [])
         assert isinstance(provider, ActionProvider)
+
+    def test_function_provider_repr(self):
+        """FunctionActionProvider __repr__ shows the name."""
+        from goapauto.models.action_provider import FunctionActionProvider
+
+        def provide(state, goal=None):
+            return []
+
+        provider = FunctionActionProvider(provide, name="test_provider")
+        assert repr(provider) == "FunctionActionProvider(name='test_provider')"
 
     def test_static_provider_ignores_state_and_goal(self):
         """Static provider behaviour is unchanged by the new provider."""
@@ -189,12 +193,8 @@ class TestPlannerWithFunctionActionProvider:
                 )
             ]
 
-        planner = Planner(
-            providers=[FunctionActionProvider(provide)], verbose=False
-        )
-        state = WorldState(
-            key_available=True, has_key=False, door_open=False
-        )
+        planner = Planner(providers=[FunctionActionProvider(provide)], verbose=False)
+        state = WorldState(key_available=True, has_key=False, door_open=False)
         goal = Goal(target_state={"door_open": True})
         result = planner.generate_plan(state, goal)
         assert result.plan == ["pickup_key", "open_door"]
