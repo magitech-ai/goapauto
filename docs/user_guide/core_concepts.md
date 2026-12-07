@@ -8,7 +8,7 @@
 
 - **Responsibility**: Stores the current state of the environment and agent.
 - **Design**: Pydantic model with dynamic attribute access (`state.key` or `state['key']`).
-- **Mutability**: Methods like `update()` mutate the instance; `copy()` and `apply()` create new instances.
+- **Mutability**: Methods like `update()` mutate the instance; `copy()` creates new instances.
 - **Three-valued logic**: Distinguishes "unknown" (never set) from "explicitly False/None" via `_UNKNOWN` sentinel and `is_known()` method.
 
 ### 2. Action System

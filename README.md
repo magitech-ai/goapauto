@@ -26,7 +26,7 @@
 
 `goapauto` provides a modular framework for AI decision-making using A\* search. It separates **Perception** (Sensors), **Thinking** (Arbitration), **Planning** (A\*), and **Acting** (Actions), making it ideal for game AI, NPCs, and simulation bots.
 
-## 🚀 Key Features (v0.2.0)
+## 🚀 Key Features (v0.6.2)
 
 - 🎯 **Goal Arbitration**: Dynamically select the best goal based on priority and state.
 - 🧠 **Smart Planning**: A\* pathfinding finds the optimal sequence of actions.
@@ -100,28 +100,11 @@ planner.register_hook("on_node_expanded", viz.on_node_expanded)
 viz.export("planning_tree.mmd")
 ```
 
-## Visualization
-
-GoapAuto includes a built-in search tree visualizer that hooks into the planning process to capture every explored node.
-
-### Capturing the Search Tree
-
-Register the visualizer hook with the planner before generating a plan:
-
-```python
-from goapauto.utils.visualizer import SearchTreeVisualizer
-
-viz = SearchTreeVisualizer()
-planner.register_hook("on_node_expanded", viz.on_node_expanded)
-planner.generate_plan(initial_state, goal)
-viz.export("search_tree.md")
-```
-
 ### Branching and Complexity
 
 Simple planning problems often result in linear "chains". To see A\* explore multiple branches, provide actions with overlapping effects or varying costs.
 
-See \[examples/complex_search_demo.py\](file:///f:/AI/goapauto/examples/complex_search_demo.py) for a scenario that demonstrates branching search trees.
+See [examples/search_tree.py](examples/search_tree.py) for a scenario that demonstrates branching search trees.
 
 ## 🤝 Contributing
 

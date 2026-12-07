@@ -17,5 +17,6 @@ Detailed reference for classes and functions.
 - [Goals](reference/goal.md): Defining objectives.
 - [Actions](reference/actions.md): Defining behaviors and effects.
 - [Planner](reference/planner.md): The A\* planning engine.
+- [Action Providers](reference/action_provider.md): Dynamic action providers.
 - [Sensors & Arbitrators](reference/perception.md): Advanced sensing and goal selection.
 - [Visualizer](reference/visualizer.md): Debugging tools.

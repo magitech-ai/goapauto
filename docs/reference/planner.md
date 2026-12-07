@@ -16,7 +16,7 @@ planner = Planner(
         "energy": 0.5
     }
 )
-result = planner.generate_plan(start_state, goal)
+result = planner.generate_plan(world_state, goal)
 ```
 
 ### Plan Execution & Handlers
