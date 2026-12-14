@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Iterator
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, PrivateAttr, model_validator
 
 from goapauto.models.actions import _UNSET_SENTINEL, Decrement, Effect, Increment, Set
 
@@ -44,6 +45,8 @@ class WorldState(BaseModel):
         arbitrary_types_allowed=True,
         validate_assignment=True,
     )
+
+    _identity: str = PrivateAttr(default_factory=lambda: uuid.uuid4().hex)
 
     # Custom __init__ removed to enforce strict keyword-only Pydantic API.
 
@@ -173,6 +176,12 @@ class WorldState(BaseModel):
         items = self.model_dump().items()
         return hash(frozenset(items))
 
+    def __eq__(self, other: object) -> bool:
+        """Compare by value only; identity is not part of equality."""
+        if not isinstance(other, WorldState):
+            return NotImplemented
+        return self.model_dump() == other.model_dump()
+
     def __len__(self) -> int:
         """Get the number of state values."""
         return len(self.model_dump())
@@ -180,6 +189,18 @@ class WorldState(BaseModel):
     def __bool__(self) -> bool:
         """Check if the state is non-empty."""
         return bool(self.model_dump())
+
+    @property
+    def identity(self) -> str:
+        """Stable object identity, independent of state values.
+
+        Two WorldStates with identical values have different identities.
+        Identity does not change when the state is mutated, unlike
+        ``hash()`` which is value-based and therefore unstable under
+        mutation. Use ``identity`` to distinguish "same object" from
+        "equal value".
+        """
+        return self._identity
 
     def get_state(self) -> dict[str, Any]:
         """Get a copy of the current state as a dictionary."""
