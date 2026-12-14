@@ -57,7 +57,6 @@ from goapauto.models.actions import (
     Unset,
 )
 from goapauto.models.caching import (
-    AsyncSensor,
     CachePolicy,
     CachingSensor,
     SensorHealth,
@@ -180,7 +179,6 @@ __all__ = [
     "ValueMeta",
     "SensorReport",
     "SensorHealth",
-    "AsyncSensor",
     "max_age",
     "oldest_staleness",
     "ReplanPolicy",
