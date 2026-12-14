@@ -61,9 +61,12 @@ def _drive_sync(gen: Generator[Any, Any, Any], perform: Callable[[Any], Any]) ->
     as in the former hand-written loops. A performer-raised
     ``StopIteration`` and non-Exception exits (KeyboardInterrupt,
     SystemExit, GeneratorExit) close the generator and propagate without
-    being thrown into it -- so for ``StopIteration`` from a handler or
-    effect, failure hooks do not fire (a declared difference from the
-    former inline loops, pinned in the seam tests). A core that catches
+    being thrown into it -- so a performer-raised ``StopIteration``
+    (e.g. from a handler) fires no failure hooks (a declared difference
+    from the former inline loops, pinned in the seam tests). An effect
+    raising ``StopIteration`` inside a core still surfaces as
+    ``RuntimeError`` via PEP 479 and follows the core's normal error
+    handling. A core that catches
     a thrown exception and returns yields its return value here; one
     that catches and yields again hands back its next request.
     """

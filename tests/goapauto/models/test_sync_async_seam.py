@@ -2,8 +2,10 @@
 
 Each scenario runs through both public drivers (sync and async) and
 asserts identical observable outcomes: resulting state, plan, hook
-sequence, and error surface. The generator cores are private; these
-tests cross only the public seam.
+sequence, and error surface. The generator cores are private and
+crossed only at the public seam -- except the two pump-contract tests
+at the end, which drive ``_drive_sync``/``_drive_async`` directly with
+a fake catching core.
 """
 
 import pytest
@@ -443,22 +445,29 @@ def test_sync_effect_stop_iteration_surfaces_as_runtime_error():
 
 
 async def test_async_execute_validation_errors_at_await_time():
+    # Each coroutine is created OUTSIDE the raises block: creation must
+    # not raise, awaiting must. That pins call-time vs await-time.
     planner = Planner(
         actions_list=[("step", {"start": True}, {"end": True}, 1.0)],
         verbose=False,
     )
+    coro = planner.async_execute_plan("not-a-state", ["step"])  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="must be a WorldState"):
-        await planner.async_execute_plan("not-a-state", ["step"])  # type: ignore[arg-type]
+        await coro
+    coro = planner.async_execute_plan(
+        WorldState(), PlanResult(plan=None, message="None plan")
+    )
     with pytest.raises(ValueError, match="contains no valid plan"):
-        await planner.async_execute_plan(
-            WorldState(), PlanResult(plan=None, message="None plan")
-        )
+        await coro
+    coro = planner.async_execute_plan(WorldState(), "invalid-type")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="must be a list"):
-        await planner.async_execute_plan(WorldState(), "invalid-type")  # type: ignore[arg-type]
+        await coro
+    coro = planner.async_execute_plan(WorldState(), [999])  # type: ignore[list-item]
     with pytest.raises(TypeError, match="must be an Action or action name"):
-        await planner.async_execute_plan(WorldState(), [999])  # type: ignore[list-item]
+        await coro
+    coro = planner.async_execute_plan(WorldState(), ["unknown_step"])
     with pytest.raises(KeyError, match="not found"):
-        await planner.async_execute_plan(WorldState(), ["unknown_step"])
+        await coro
 
 
 async def test_arun_post_loop_interrupt():
