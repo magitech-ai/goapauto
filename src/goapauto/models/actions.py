@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
@@ -344,8 +345,46 @@ class Action:
                 return False
         return True
 
+    def _apply_gen(self, state: Any) -> Generator[Any, Any, Any]:
+        """The one effect-application loop, as a generator core.
+
+        Yields only for coroutine effects: the yielded coroutine is
+        awaited by the async driver, whose result is sent back in.
+        The sync driver never receives a yield without failing loud
+        (see :meth:`apply`). Applicability is the caller's check.
+        """
+        # Create a copy of the state
+        # WorldState (Pydantic) has a copy() method
+        new_state = state.copy(deep=True)
+
+        # Apply each effect to the new state
+        for attr, effect in self.effects.items():
+            if callable(effect):
+                # For callable effects (including Effect objects),
+                # pass the current attribute value
+                # Missing attributes are treated as 0 so effects
+                # like Increment/Decrement can create new attributes
+                current_val = getattr(state, attr, 0)
+                if inspect.iscoroutinefunction(effect):
+                    result = yield effect(current_val)
+                else:
+                    result = effect(current_val)
+                if result is _UNSET_SENTINEL:
+                    # Unset/Delete effect - remove the attribute
+                    if hasattr(new_state, attr):
+                        delattr(new_state, attr)
+                else:
+                    setattr(new_state, attr, result)
+            else:
+                setattr(new_state, attr, effect)
+
+        return new_state
+
     def apply(self, state: Any) -> Any:
         """Apply this action to the current state and return a new state.
+
+        A coroutine effect fails loud with :class:`TypeError` here --
+        use :meth:`async_apply` for coroutine effects.
 
         Args:
             state: The current world state to apply the action to
@@ -353,6 +392,8 @@ class Action:
         Returns:
             A new state with the action's effects applied
         """
+        from goapauto.models.execution import _drive_sync
+
         if not self.is_applicable(state):
             raise ValueError(
                 f"Action {self.name} is not applicable to the current state"
@@ -360,28 +401,15 @@ class Action:
 
         logger.info("Applying action: %s", self.name)
         try:
-            # Create a copy of the state
-            # WorldState (Pydantic) has a copy() method
-            new_state = state.copy(deep=True)
 
-            # Apply each effect to the new state
-            for attr, effect in self.effects.items():
-                if callable(effect):
-                    # For callable effects (including Effect objects),
-                    # pass the current attribute value
-                    # Missing attributes are treated as 0 so effects
-                    # like Increment/Decrement can create new attributes
-                    current_val = getattr(state, attr, 0)
-                    result = effect(current_val)
-                    if result is _UNSET_SENTINEL:
-                        # Unset/Delete effect - remove the attribute
-                        if hasattr(new_state, attr):
-                            delattr(new_state, attr)
-                    else:
-                        setattr(new_state, attr, result)
-                else:
-                    setattr(new_state, attr, effect)
+            def fail_loud(coro: Any) -> Any:
+                coro.close()
+                raise TypeError(
+                    f"Async effect for action {self.name!r} cannot be used "
+                    "in synchronous apply. Use async_apply instead."
+                )
 
+            new_state = _drive_sync(self._apply_gen(state), fail_loud)
             logger.debug("New state after %s: %s", self.name, new_state)
             return new_state
 
@@ -400,6 +428,8 @@ class Action:
         Returns:
             A new state with the action's effects applied
         """
+        from goapauto.models.execution import _drive_async
+
         if not self.is_applicable(state):
             raise ValueError(
                 f"Action {self.name} is not applicable to the current state"
@@ -407,28 +437,11 @@ class Action:
 
         logger.info("Applying action asynchronously: %s", self.name)
         try:
-            # Create a copy of the state
-            new_state = state.copy(deep=True)
 
-            # Apply each effect to the new state
-            for attr, effect in self.effects.items():
-                if callable(effect):
-                    current_val = getattr(state, attr, 0)
-                    import inspect
+            async def await_effect(coro: Any) -> Any:
+                return await coro
 
-                    if inspect.iscoroutinefunction(effect):
-                        result = await effect(current_val)
-                    else:
-                        result = effect(current_val)
-                    if result is _UNSET_SENTINEL:
-                        # Unset/Delete effect - remove the attribute
-                        if hasattr(new_state, attr):
-                            delattr(new_state, attr)
-                    else:
-                        setattr(new_state, attr, result)
-                else:
-                    setattr(new_state, attr, effect)
-
+            new_state = await _drive_async(self._apply_gen(state), await_effect)
             logger.debug("New state after async %s: %s", self.name, new_state)
             return new_state
 

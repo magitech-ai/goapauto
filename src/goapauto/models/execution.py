@@ -16,9 +16,10 @@ that point is always a fully-applied, consistent ``WorldState``.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import threading
 import time
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, get_args
 
 from goapauto.models.worldstate import WorldState
@@ -41,6 +42,79 @@ InterruptSource = Literal[
 _ExecutionState = Literal[
     "initialized", "running", "completed", "interrupted", "failed"
 ]
+
+
+@dataclass(frozen=True)
+class _ActionStep:
+    """One action application yielded by a generator core to its driver."""
+
+    action: Any
+    state: WorldState
+
+
+def _drive_sync(gen: Generator[Any, Any, Any], perform: Callable[[Any], Any]) -> Any:
+    """Pump a generator core to completion with a synchronous performer.
+
+    The performer executes each yielded request; its result is sent back
+    into the generator. Performer exceptions are thrown back into the
+    generator so its own error handling (hook rules) runs there, exactly
+    as in the former hand-written loops. Non-Exception exits
+    (KeyboardInterrupt, SystemExit, GeneratorExit, StopIteration) close
+    the generator and propagate without being thrown into it.
+    """
+    try:
+        request = next(gen)
+    except StopIteration as stop:
+        return stop.value
+    while True:
+        try:
+            result = perform(request)
+        except BaseException as exc:
+            if not isinstance(exc, Exception) or isinstance(exc, StopIteration):
+                gen.close()
+                raise
+            # Our cores re-raise after their hook handling, so this
+            # propagates; a core that caught and yielded again would
+            # hand back its next request here and the loop continues.
+            request = gen.throw(exc)
+        else:
+            try:
+                request = gen.send(result)
+            except StopIteration as stop:
+                return stop.value
+
+
+async def _drive_async(
+    gen: Generator[Any, Any, Any], perform: Callable[[Any], Any]
+) -> Any:
+    """Async twin of :func:`_drive_sync`; the performer is awaited.
+
+    ``asyncio.CancelledError`` closes the generator and propagates
+    without hook handling, matching the former async loops.
+    """
+    try:
+        request = next(gen)
+    except StopIteration as stop:
+        return stop.value
+    while True:
+        try:
+            result = await perform(request)
+        except asyncio.CancelledError:
+            gen.close()
+            raise
+        except BaseException as exc:
+            if not isinstance(exc, Exception) or isinstance(exc, StopIteration):
+                gen.close()
+                raise
+            # Our cores re-raise after their hook handling, so this
+            # propagates; a core that caught and yielded again would
+            # hand back its next request here and the loop continues.
+            request = gen.throw(exc)
+        else:
+            try:
+                request = gen.send(result)
+            except StopIteration as stop:
+                return stop.value
 
 
 def _check_interrupt_args(reason: str, source: str) -> None:
@@ -372,7 +446,14 @@ class PlanExecution:
                 "the CancelledError still propagates unchanged"
             )
 
-    def _run_sync(self) -> WorldState:
+    def _run_gen(self) -> Generator[_ActionStep, Any, WorldState]:
+        """The one execution loop, as a generator core.
+
+        Yields each action application to the sync or async driver;
+        the driver sends the resulting state back in. Interrupt
+        boundaries, hook order, and failure-hook semantics live here,
+        once, for both modes.
+        """
         from goapauto.models.goap_planner import PlanExecutionError
 
         planner = self._planner
@@ -407,16 +488,7 @@ class PlanExecution:
                 )
             planner._trigger_hook("on_action_start", action=action, state=working_state)
             try:
-                if name in planner.execution_handlers:
-                    handler = planner.execution_handlers[name]
-                    if inspect.iscoroutinefunction(handler):
-                        raise TypeError(
-                            f"Async execution handler for action '{name}' cannot be "
-                            "used in synchronous run. Use arun instead."
-                        )
-                    working_state = handler(working_state, action)
-                else:
-                    working_state = action.apply(working_state)
+                working_state = yield _ActionStep(action, working_state)
                 self._working_state = working_state
             except Exception as e:
                 if not isinstance(e, (TypeError, PlanExecutionError)):
@@ -441,62 +513,25 @@ class PlanExecution:
         planner._trigger_hook("on_execution_complete", state=working_state)
         return working_state
 
-    async def _arun_async(self) -> WorldState:
-        from goapauto.models.goap_planner import PlanExecutionError
+    def _run_sync(self) -> WorldState:
+        """Sync driver: pump :meth:`_run_gen` with synchronous application."""
 
-        planner = self._planner
-        initial_snapshot = self._initial_state.copy(deep=True)
-        self._initial_snapshot = initial_snapshot
-        working_state = initial_snapshot.copy(deep=True)
-        self._working_state = working_state
-
-        if self._interrupt_requested():
-            self._take_interrupt_path()
-
-        for name in self._plan_names:
-            action = planner._get_action_by_name(name, working_state, self._goal)
-            if action is None:
-                raise KeyError(f"Action '{name}' not found in registered providers.")
-            if self._interrupt_requested():
-                self._take_interrupt_path()
-            if not action.is_applicable(working_state):
-                planner._trigger_hook(
-                    "on_action_failed", action=action, state=working_state
-                )
-                planner._trigger_hook(
-                    "on_execution_failed", action=action, state=working_state
-                )
-                raise PlanExecutionError(
-                    f"Action '{action.name}' is not applicable to current state."
-                )
-            planner._trigger_hook("on_action_start", action=action, state=working_state)
-            try:
-                if name in planner.execution_handlers:
-                    handler = planner.execution_handlers[name]
-                    if inspect.iscoroutinefunction(handler):
-                        working_state = await handler(working_state, action)
-                    else:
-                        working_state = handler(working_state, action)
-                else:
-                    working_state = await action.async_apply(working_state)
-                self._working_state = working_state
-            except Exception as e:
-                if not isinstance(e, PlanExecutionError):
-                    planner._trigger_hook(
-                        "on_action_failed", action=action, state=working_state
-                    )
-                    planner._trigger_hook(
-                        "on_execution_failed", action=action, state=working_state
-                    )
-                raise
-            with self._lock:
-                self._executed.append(name)
-            planner._trigger_hook(
-                "on_action_complete", action=action, state=working_state
+        def perform(step: _ActionStep) -> WorldState:
+            return self._planner._perform_action_sync(
+                step.action,
+                step.state,
+                async_handler_message=(
+                    f"Async execution handler for action '{step.action.name}' "
+                    "cannot be used in synchronous run. Use arun instead."
+                ),
             )
 
-        if self._interrupt_requested():
-            self._take_interrupt_path()
+        return _drive_sync(self._run_gen(), perform)
 
-        planner._trigger_hook("on_execution_complete", state=working_state)
-        return working_state
+    async def _arun_async(self) -> WorldState:
+        """Async driver: pump :meth:`_run_gen` with awaited application."""
+
+        async def perform(step: _ActionStep) -> WorldState:
+            return await self._planner._perform_action_async(step.action, step.state)
+
+        return await _drive_async(self._run_gen(), perform)
