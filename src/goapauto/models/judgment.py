@@ -570,6 +570,7 @@ class JudgmentSensor(Sensor):
         )
         start = time.monotonic()
         gate = _GateInfo(gating_enabled=self._gating_enabled)
+        response: JudgmentResponse | None = None
         try:
             response = self._judge.judge(dict(observation), dict(self._questions))
             values, gate = self._extract(response, dict(self._questions))
@@ -585,9 +586,17 @@ class JudgmentSensor(Sensor):
             )
             self._last_error = type(exc).__name__
             self._last_gate = gate
+            error_usage = response.usage if response is not None else None
+            error_model = response.model if response is not None else None
             if not exc.retryable:
                 self._record_telemetry(
-                    latency_ms, exc, stale_cache_hit=False, gate=gate
+                    latency_ms,
+                    exc,
+                    stale_cache_hit=False,
+                    usage=error_usage,
+                    gate=gate,
+                    staleness="dead",
+                    model=error_model,
                 )
                 raise
             report = self._absorb_report(exc, name)
@@ -595,8 +604,10 @@ class JudgmentSensor(Sensor):
                 latency_ms,
                 exc,
                 stale_cache_hit=report is not None,
+                usage=error_usage,
                 gate=gate,
                 staleness=_worst_band_value(report.meta) if report else "dead",
+                model=error_model,
             )
             if report is None:
                 report = SensorReport(values={}, meta={}, sensor=name)
@@ -960,6 +971,7 @@ class JudgmentGoalStrategy:
             gated=self._stats.gated,
         )
         start = time.monotonic()
+        response: JudgmentResponse | None = None
         try:
             question = ChoiceQuestion(
                 instructions=self._instructions,
@@ -1006,12 +1018,12 @@ class JudgmentGoalStrategy:
             self._record_telemetry(
                 latency_ms,
                 exc,
+                usage=response.usage if response is not None else None,
                 gate=_GateInfo(
                     gating_enabled=self._confidence_threshold is not None,
-                    fallback_reason=(
-                        "error" if self._confidence_threshold is not None else None
-                    ),
+                    fallback_reason="error",
                 ),
+                model=response.model if response is not None else None,
             )
             if exc.retryable:
                 logger.warning(

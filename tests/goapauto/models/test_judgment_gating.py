@@ -393,8 +393,28 @@ class TestSensorGating:
         assert record.error == "JudgmentError"
         assert record.gate_decisions == ()
         assert record.gating_enabled is True
+        assert record.staleness == "dead"
+        assert record.input_tokens == 10
         assert sensor.stats().errors == 1
         assert sensor.stats().gated == 0
+
+    def test_mixed_blocked_then_corrupt_erases_partial_decisions(self):
+        # Pinned as intended (matches the former JevSensor _last_gate
+        # reset): a corrupt confidence mid-call discards decisions
+        # already made in the same call from telemetry and counters.
+        records = []
+        judge = _ScriptedJudge(
+            [_response(threat_confidence=0.1, hunger_confidence=math.nan)]
+        )
+        sensor = _sensor(judge, confidence_threshold=0.8, telemetry=records.append)
+        with pytest.raises(JudgmentError, match="not a float in"):
+            sensor.sense()
+        (record,) = records
+        assert record.gate_decisions == ()
+        assert record.gated_questions == ()
+        assert sensor.stats().gated == 0
+        assert sensor.diagnostics()["gated_questions_last_call"] == []
+        assert sensor.diagnostics()["gated_total"] == 0
 
     def test_corrupt_confidence_direct_extract_raises(self):
         sensor = _sensor(_ScriptedJudge([]), confidence_threshold=0.8)
@@ -590,8 +610,36 @@ class TestStrategyGating:
         assert record.error == "JudgmentError"
         assert record.fallback_reason == "error"
         assert record.gate_decisions == ()
+        assert record.input_tokens == 10
         assert strategy.stats().errors == 1
         assert strategy.stats().gated == 0
+
+    def test_corrupt_confidence_record_carries_model(self):
+        records = []
+        response = JudgmentResponse(
+            answers={"goal": ChoiceAnswer("Sleep", math.nan)},
+            backend="fake",
+            model="m1",
+            usage=TokenUsage(input_tokens=10, output_tokens=5),
+        )
+        judge = _ScriptedJudge([response])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
+        with pytest.raises(JudgmentError, match="not a float in"):
+            strategy.select(_goals(), WorldState())
+        (record,) = records
+        assert record.model == "m1"
+        assert record.input_tokens == 10
+
+    def test_error_path_telemetry_ungated_records_error_fallback(self):
+        records = []
+        judge = _ScriptedJudge([JudgmentError("down", backend="fake", retryable=True)])
+        strategy = _strategy(judge, telemetry=records.append)
+        goals = _goals()
+        assert strategy.select(goals, WorldState()) is goals[0]
+        (record,) = records
+        assert record.error == "JudgmentError"
+        assert record.fallback_reason == "error"
+        assert record.gating_enabled is False
 
     def test_strategy_block_log_line(self, caplog):
         judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=0.2)])
