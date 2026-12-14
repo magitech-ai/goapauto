@@ -87,6 +87,44 @@ class TestWorldState:
         assert hash(ws1) == hash(ws2)
         assert hash(ws1) != hash(ws3)
 
+    def test_identity_distinguishes_objects(self):
+        """Two WorldStates with identical values have different identities."""
+        ws1 = WorldState(a=1, b=2)
+        ws2 = WorldState(a=1, b=2)
+
+        assert ws1 == ws2  # equal by value
+        assert ws1.identity != ws2.identity  # different objects
+        assert ws1 is not ws2
+
+    def test_identity_stable_under_mutation(self):
+        """Identity does not change when the state is mutated."""
+        ws = WorldState(a=1)
+        before = ws.identity
+        ws.a = 2
+        ws.update({"b": 3})
+        ws.clear()
+        assert ws.identity == before
+
+    def test_identity_not_in_model_dump(self):
+        """Identity is a private attribute, not serialized."""
+        ws = WorldState(a=1)
+        assert "identity" not in ws.model_dump()
+        assert "_identity" not in ws.model_dump()
+        assert "identity" not in ws.to_dict()
+
+    def test_identity_not_in_equality_or_hash(self):
+        """Identity does not participate in value equality or hashing."""
+        ws1 = WorldState(a=1)
+        ws2 = WorldState(a=1)
+        assert ws1 == ws2
+        assert hash(ws1) == hash(ws2)
+        assert ws1.identity != ws2.identity
+
+    def test_eq_with_non_worldstate(self):
+        """Comparing with a non-WorldState returns NotImplemented (falls back)."""
+        ws = WorldState(a=1)
+        assert ws != "not a worldstate"
+
     def test_diff(self):
         """Test state differencing."""
         ws1 = WorldState(a=1, b=2, c=3)
