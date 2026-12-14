@@ -194,6 +194,65 @@ class TestConstruction:
         assert result is True
 
 
+class TestDecisionEdges:
+    def test_adopt_records_edge(
+        self, policy: ReplanPolicy, state: WorldState, goal: Goal
+    ):
+        policy.adopt(state, goal)
+        edges = policy.get_decision_edges()
+        assert len(edges) == 1
+        edge = edges[0]
+        assert edge["source"] == "adopt"
+        assert edge["state_identity"] == state.identity
+        assert edge["goal_identity"] == getattr(goal, "identity", None)
+        assert edge["reason"] is None
+        assert edge["replan"] is None
+        assert edge["tick_id"] is None
+
+    def test_should_replan_records_edge(
+        self, adopted: ReplanPolicy, state: WorldState, goal: Goal
+    ):
+        decision = adopted.should_replan(state, goal, ["pickup_key", "open_door"])
+        edges = adopted.get_decision_edges()
+        assert len(edges) == 2  # adopt + should_replan
+        edge = edges[1]
+        assert edge["source"] == "should_replan"
+        assert edge["state_identity"] == state.identity
+        assert edge["goal_identity"] == getattr(goal, "identity", None)
+        assert edge["reason"] == decision.reason.value
+        assert edge["replan"] == decision.replan
+
+    def test_should_replan_records_multiple_edges(
+        self, adopted: ReplanPolicy, state: WorldState, goal: Goal
+    ):
+        adopted.should_replan(state, goal, ["pickup_key", "open_door"])
+        adopted.should_replan(state, goal, None)
+        edges = adopted.get_decision_edges()
+        assert len(edges) == 3  # adopt + 2 should_replan
+        assert edges[0]["source"] == "adopt"
+        assert edges[1]["source"] == "should_replan"
+        assert edges[2]["source"] == "should_replan"
+        assert edges[2]["reason"] == ReplanReason.NO_PLAN.value
+        assert edges[2]["replan"] is True
+
+    def test_get_decision_edges_returns_copy(
+        self, adopted: ReplanPolicy, state: WorldState, goal: Goal
+    ):
+        adopted.should_replan(state, goal, ["pickup_key", "open_door"])
+        edges = adopted.get_decision_edges()
+        assert len(edges) == 2  # adopt + should_replan
+        edges.append({"source": "tampered"})
+        assert len(adopted.get_decision_edges()) == 2
+
+    def test_reset_clears_edges(
+        self, adopted: ReplanPolicy, state: WorldState, goal: Goal
+    ):
+        adopted.should_replan(state, goal, ["pickup_key", "open_door"])
+        assert len(adopted.get_decision_edges()) == 2  # adopt + should_replan
+        adopted.reset()
+        assert len(adopted.get_decision_edges()) == 0
+
+
 class TestAdoption:
     def test_should_replan_before_adopt_raises(
         self, policy: ReplanPolicy, state: WorldState, goal: Goal
@@ -385,6 +444,26 @@ class TestPlanInvalid:
         assert calls[0]["executed_actions"] == ["pickup_key"]
         assert calls[0]["time_budget"] is None
         assert result.plan is not None
+
+    def test_replan_records_edge(
+        self,
+        adopted: ReplanPolicy,
+        state: WorldState,
+        goal: Goal,
+        planner: Planner,
+    ):
+        decision = adopted.should_replan(state, goal, ["open_door"])
+        adopted.note_executed("pickup_key")
+        adopted.replan(state, goal, decision)
+        edges = adopted.get_decision_edges()
+        assert len(edges) == 3  # adopt + should_replan + replan
+        assert edges[0]["source"] == "adopt"
+        assert edges[1]["source"] == "should_replan"
+        assert edges[2]["source"] == "replan"
+        assert edges[2]["state_identity"] == state.identity
+        assert edges[2]["goal_identity"] == getattr(goal, "identity", None)
+        assert edges[2]["reason"] == decision.reason.value
+        assert edges[2]["replan"] is True
 
     def test_policy_time_budget_passed_through(
         self,

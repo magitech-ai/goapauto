@@ -218,6 +218,7 @@ class ReplanPolicy:
         self._last_replan_tick_id: int | str | None = None
         self._unthrottled_streak = 0
         self._circuit_open = False
+        self._decision_edges: list[dict[str, Any]] = []
 
     def register_hook(
         self, event: str, callback: Callable[..., Any], required: bool = True
@@ -282,6 +283,9 @@ class ReplanPolicy:
         self._unthrottled_streak = 0
         self._circuit_open = False
         self._adopted = True
+        self._record_edge(
+            "adopt", state.identity, getattr(goal, "identity", None), None, None
+        )
 
     def reset(self) -> None:
         """Forget everything, including adoption.
@@ -303,6 +307,19 @@ class ReplanPolicy:
                 f"action_name must be a str, got {type(action_name).__name__}"
             )
         self._executed.append(action_name)
+
+    def get_decision_edges(self) -> list[dict[str, Any]]:
+        """Return a copy of the decision-graph edges recorded so far.
+
+        Each edge is a dict with keys:
+        - ``source``: 'adopt', 'should_replan', or 'replan'
+        - ``state_identity``: WorldState.identity at the time of the edge
+        - ``goal_identity``: Goal.identity at the time of the edge
+        - ``reason``: ReplanReason value, or None
+        - ``replan``: whether the decision was to replan, or None
+        - ``tick_id``: opaque tick context, or None
+        """
+        return list(self._decision_edges)
 
     def should_replan(
         self,
@@ -530,6 +547,13 @@ class ReplanPolicy:
             self._circuit_open = False
         self._pending_state = state
         self._pending_goal = goal
+        self._record_edge(
+            "should_replan",
+            state.identity,
+            getattr(goal, "identity", None),
+            decision.reason.value,
+            decision.replan,
+        )
         if (
             emit_hooks
             and not decision.replan
@@ -537,6 +561,37 @@ class ReplanPolicy:
         ):
             self._trigger_hook("on_replan_skipped", decision=decision)
         return decision
+
+    def _record_edge(
+        self,
+        source: str,
+        state_identity: str | None,
+        goal_identity: str | None,
+        reason: str | None,
+        replan: bool | None,
+        tick_id: int | str | None = None,
+    ) -> None:
+        """Record a decision-graph edge for diagnostics.
+
+        Args:
+            source: The call site that produced the edge ('adopt',
+                'should_replan', or 'replan').
+            state_identity: The WorldState.identity at the time of the edge.
+            goal_identity: The Goal.identity at the time of the edge.
+            reason: The ReplanReason value, if any.
+            replan: Whether the decision was to replan, if any.
+            tick_id: Opaque tick context, if any.
+        """
+        self._decision_edges.append(
+            {
+                "source": source,
+                "state_identity": state_identity,
+                "goal_identity": goal_identity,
+                "reason": reason,
+                "replan": replan,
+                "tick_id": tick_id,
+            }
+        )
 
     def replan(
         self,
@@ -590,6 +645,14 @@ class ReplanPolicy:
 
         effective_tick = (
             tick_id if tick_id is not None else decision.detail.get("tick_id")
+        )
+        self._record_edge(
+            "replan",
+            state.identity,
+            getattr(goal, "identity", None),
+            decision.reason.value,
+            True,
+            tick_id=effective_tick,
         )
         if effective_tick is not None:
             if effective_tick != self._last_tick_id:
