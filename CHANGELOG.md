@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-14
+
+### Added
+
+- **add decision-edge tracking to ReplanPolicy**
+- **add stable object identity to WorldState**
+- **collapse hook registration into HooksModule, remove dead get_search_graph duplicate**
+
+### Fixed
+
+- **address review findings — remove dead code, fix observer leak, tighten typing**
+
+### Changed
+
+- **deepen Sensor interface with rich base class**
+
 ## [0.8.0] - 2026-12-13
 
 ### Fixed
