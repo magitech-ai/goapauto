@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import heapq
+import inspect
 import io
 import itertools
 import logging
 import math
 import os
 import sys
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -17,7 +19,12 @@ from typing import (
 
 from goapauto.models.action_provider import ActionProvider, StaticActionProvider
 from goapauto.models.actions import Action, Actions
-from goapauto.models.execution import PlanExecution
+from goapauto.models.execution import (
+    PlanExecution,
+    _ActionStep,
+    _drive_async,
+    _drive_sync,
+)
 from goapauto.models.goal import Goal
 from goapauto.models.node import Node
 from goapauto.models.worldstate import WorldState
@@ -335,46 +342,63 @@ class Planner:
         """
         return self._get_action_by_name(name, state, goal)
 
-    def execute_plan(
-        self,
-        initial_state: WorldState,
-        plan: Plan | list[Action] | PlanResult,
-        goal: Goal | None = None,
+    def _perform_action_sync(
+        self, action: Action, state: WorldState, *, async_handler_message: str
     ) -> WorldState:
-        """Execute a sequence of actions on the initial state and return the final state.
+        """Apply one action synchronously: registered handler, else ``action.apply``."""
+        if action.name in self.execution_handlers:
+            handler = self.execution_handlers[action.name]
+            if inspect.iscoroutinefunction(handler):
+                raise TypeError(async_handler_message)
+            return handler(state, action)
+        return action.apply(state)
 
-        Args:
-            initial_state: Starting WorldState
-            plan: Sequence of action names, Action objects, or a PlanResult
-            goal: Optional Goal context for dynamic action providers
+    async def _perform_action_async(
+        self, action: Action, state: WorldState
+    ) -> WorldState:
+        """Apply one action asynchronously, awaiting coroutine handlers."""
+        if action.name in self.execution_handlers:
+            handler = self.execution_handlers[action.name]
+            if inspect.iscoroutinefunction(handler):
+                return await handler(state, action)
+            return handler(state, action)
+        return await action.async_apply(state)
 
-        Returns:
-            WorldState after executing all plan steps
-
-        Raises:
-            TypeError: If initial_state/plan has an invalid type or an async handler is used
-            ValueError: If PlanResult.plan is None
-            KeyError: If an action name is not found in registered providers
-            PlanExecutionError: If an action's preconditions are not met
-        """
-        if not isinstance(initial_state, WorldState):
-            raise TypeError("initial_state must be a WorldState instance")
-
-        steps: list[str | Action] = []
+    @staticmethod
+    def _normalize_plan_steps(
+        plan: Plan | list[Action] | PlanResult,
+    ) -> list[str | Action]:
+        """Unwrap a plan argument to a step list, exactly as the twin loops did."""
         if hasattr(plan, "plan") and hasattr(plan, "message"):
             p_plan = plan.plan
             if p_plan is None:
                 raise ValueError("PlanResult contains no valid plan to execute.")
-            steps = list(p_plan)
+            return list(p_plan)
         elif isinstance(plan, list):
-            steps = list(plan)
+            return list(plan)
         elif isinstance(plan, tuple):
-            steps = list(plan)
+            return list(plan)
         else:
             raise TypeError(
                 "plan must be a list of action names/Action objects or a PlanResult"
             )
 
+    def _execute_gen(
+        self,
+        initial_state: WorldState,
+        plan: Plan | list[Action] | PlanResult,
+        goal: Goal | None = None,
+    ) -> Generator[_ActionStep, Any, WorldState]:
+        """The one plan-execution loop, as a generator core.
+
+        Yields each action application to the sync or async driver.
+        Failure-hook semantics live here, once: hooks are suppressed
+        for ``TypeError`` and ``PlanExecutionError`` in both modes.
+        """
+        if not isinstance(initial_state, WorldState):
+            raise TypeError("initial_state must be a WorldState instance")
+
+        steps = self._normalize_plan_steps(plan)
         current_state = initial_state.copy(deep=True)
 
         for step in steps:
@@ -406,18 +430,7 @@ class Planner:
             self._trigger_hook("on_action_start", action=action, state=current_state)
 
             try:
-                if action.name in self.execution_handlers:
-                    handler = self.execution_handlers[action.name]
-                    import inspect
-
-                    if inspect.iscoroutinefunction(handler):
-                        raise TypeError(
-                            f"Async execution handler for action '{action.name}' cannot be used in "
-                            "synchronous execute_plan. Use async_execute_plan instead."
-                        )
-                    current_state = handler(current_state, action)
-                else:
-                    current_state = action.apply(current_state)
+                current_state = yield _ActionStep(action, current_state)
             except Exception as e:
                 if not isinstance(e, (TypeError, PlanExecutionError)):
                     self._trigger_hook(
@@ -432,6 +445,41 @@ class Planner:
 
         self._trigger_hook("on_execution_complete", state=current_state)
         return current_state
+
+    def execute_plan(
+        self,
+        initial_state: WorldState,
+        plan: Plan | list[Action] | PlanResult,
+        goal: Goal | None = None,
+    ) -> WorldState:
+        """Execute a sequence of actions on the initial state and return the final state.
+
+        Args:
+            initial_state: Starting WorldState
+            plan: Sequence of action names, Action objects, or a PlanResult
+            goal: Optional Goal context for dynamic action providers
+
+        Returns:
+            WorldState after executing all plan steps
+
+        Raises:
+            TypeError: If initial_state/plan has an invalid type or an async handler is used
+            ValueError: If PlanResult.plan is None
+            KeyError: If an action name is not found in registered providers
+            PlanExecutionError: If an action's preconditions are not met
+        """
+
+        def perform(step: _ActionStep) -> WorldState:
+            return self._perform_action_sync(
+                step.action,
+                step.state,
+                async_handler_message=(
+                    f"Async execution handler for action '{step.action.name}' cannot be used in "
+                    "synchronous execute_plan. Use async_execute_plan instead."
+                ),
+            )
+
+        return _drive_sync(self._execute_gen(initial_state, plan, goal), perform)
 
     async def async_execute_plan(
         self,
@@ -455,79 +503,11 @@ class Planner:
             KeyError: If an action name is not found in registered providers
             PlanExecutionError: If an action's preconditions are not met
         """
-        if not isinstance(initial_state, WorldState):
-            raise TypeError("initial_state must be a WorldState instance")
 
-        steps: list[str | Action] = []
-        if hasattr(plan, "plan") and hasattr(plan, "message"):
-            p_plan = plan.plan
-            if p_plan is None:
-                raise ValueError("PlanResult contains no valid plan to execute.")
-            steps = list(p_plan)
-        elif isinstance(plan, list):
-            steps = list(plan)
-        elif isinstance(plan, tuple):
-            steps = list(plan)
-        else:
-            raise TypeError(
-                "plan must be a list of action names/Action objects or a PlanResult"
-            )
+        async def perform(step: _ActionStep) -> WorldState:
+            return await self._perform_action_async(step.action, step.state)
 
-        current_state = initial_state.copy(deep=True)
-
-        for step in steps:
-            action: Action | None = None
-            if isinstance(step, Action):
-                action = step
-            elif isinstance(step, str):
-                action = self._get_action_by_name(step, current_state, goal)
-                if action is None:
-                    raise KeyError(
-                        f"Action '{step}' not found in registered providers."
-                    )
-            else:
-                raise TypeError(
-                    f"Plan step must be an Action or action name string, got {type(step)}"
-                )
-
-            if not action.is_applicable(current_state):
-                self._trigger_hook(
-                    "on_action_failed", action=action, state=current_state
-                )
-                self._trigger_hook(
-                    "on_execution_failed", action=action, state=current_state
-                )
-                raise PlanExecutionError(
-                    f"Action '{action.name}' is not applicable to current state."
-                )
-
-            self._trigger_hook("on_action_start", action=action, state=current_state)
-
-            try:
-                if action.name in self.execution_handlers:
-                    handler = self.execution_handlers[action.name]
-                    import inspect
-
-                    if inspect.iscoroutinefunction(handler):
-                        current_state = await handler(current_state, action)
-                    else:
-                        current_state = handler(current_state, action)
-                else:
-                    current_state = await action.async_apply(current_state)
-            except Exception as e:
-                if not isinstance(e, PlanExecutionError):
-                    self._trigger_hook(
-                        "on_action_failed", action=action, state=current_state
-                    )
-                    self._trigger_hook(
-                        "on_execution_failed", action=action, state=current_state
-                    )
-                raise
-
-            self._trigger_hook("on_action_complete", action=action, state=current_state)
-
-        self._trigger_hook("on_execution_complete", state=current_state)
-        return current_state
+        return await _drive_async(self._execute_gen(initial_state, plan, goal), perform)
 
     def begin_execution(
         self,
@@ -567,20 +547,7 @@ class Planner:
         if not isinstance(initial_state, WorldState):
             raise TypeError("initial_state must be a WorldState instance")
 
-        raw_steps: list[str | Action] = []
-        if hasattr(plan, "plan") and hasattr(plan, "message"):
-            p_plan = plan.plan
-            if p_plan is None:
-                raise ValueError("PlanResult contains no valid plan to execute.")
-            raw_steps = list(p_plan)
-        elif isinstance(plan, list):
-            raw_steps = list(plan)
-        elif isinstance(plan, tuple):
-            raw_steps = list(plan)
-        else:
-            raise TypeError(
-                "plan must be a list of action names/Action objects or a PlanResult"
-            )
+        raw_steps = self._normalize_plan_steps(plan)
 
         names: list[str] = []
         for step in raw_steps:
@@ -620,6 +587,32 @@ class Planner:
         self._log(logging.INFO, f"- Execution time: {stats.execution_time:.4f} seconds")
         self._log(logging.INFO, "=" * 50 + "\n")
 
+    def _prepare_plan(
+        self,
+        world_state: dict[str, Any] | WorldState,
+        goal: dict[str, Any] | Goal,
+        max_depth: int | None,
+        heuristic_fn: HeuristicFn | None,
+        time_budget: float | None,
+    ) -> tuple[WorldState, Goal, HeuristicFn | None, float]:
+        """Shared planning preamble: validate budget, header, stats, convert.
+
+        Returns ``(world_state, goal, h_fn, start_time)`` with inputs
+        converted to ``WorldState``/``Goal``. The already-satisfied
+        shortcut and the ``deadline`` computation stay with each caller,
+        in the original order (deadline after the shortcut).
+        """
+        _validate_time_budget(time_budget)
+
+        self._print_header(goal)
+        start_time = time.time()
+        self.stats = PlanStats()
+        self.stats.budget_limit = time_budget
+        h_fn = heuristic_fn or self.heuristic_fn
+
+        world_state, goal = self._validate_and_convert(world_state, goal, max_depth)
+        return world_state, goal, h_fn, start_time
+
     def generate_plan(
         self,
         world_state: dict[str, Any] | WorldState,
@@ -653,22 +646,16 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        _validate_time_budget(time_budget)
-        import time
-
-        self._print_header(goal)
-        start_time = time.time()
-        self.stats = PlanStats()
-        self.stats.budget_limit = time_budget
-        h_fn = heuristic_fn or self.heuristic_fn
-
-        world_state, goal = self._validate_and_convert(world_state, goal, max_depth)
+        world_state, goal, h_fn, start_time = self._prepare_plan(
+            world_state, goal, max_depth, heuristic_fn, time_budget
+        )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
 
         deadline = time.monotonic() + time_budget if time_budget is not None else None
+
         plan, schedule = self._find_plan(world_state, goal, max_depth, h_fn, deadline)
         return self._finalize_plan_generation(plan, schedule, start_time)
 
@@ -705,74 +692,19 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        _validate_time_budget(time_budget)
-        import time
-
-        self._print_header(goal)
-        start_time = time.time()
-        self.stats = PlanStats()
-        self.stats.budget_limit = time_budget
-        h_fn = heuristic_fn or self.heuristic_fn
-
-        world_state, goal = self._validate_and_convert(world_state, goal, max_depth)
+        world_state, goal, h_fn, start_time = self._prepare_plan(
+            world_state, goal, max_depth, heuristic_fn, time_budget
+        )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
 
-        # Find plan from current state
         deadline = time.monotonic() + time_budget if time_budget is not None else None
+
+        # Find plan from current state
         plan, schedule = self._find_plan(world_state, goal, max_depth, h_fn, deadline)
-
-        if not plan:
-            return self._finalize_plan_generation([], None, start_time)
-
-        # Filter out already executed actions from the beginning of the plan.
-        # Only a leading run matching the executed sequence in order is
-        # stripped: executed actions that are not a prefix of the fresh
-        # plan are left alone so needed later steps are never dropped.
-        remaining_plan = list(plan)
-        for executed_name in executed_actions:
-            if remaining_plan and remaining_plan[0] == executed_name:
-                remaining_plan.pop(0)
-            else:
-                break
-
-        if not remaining_plan:
-            self.stats.execution_time = time.time() - start_time
-            return PlanResult(
-                plan=[],
-                message="✅ All executed actions complete the plan!",
-                schedule=None,
-            )
-
-        # Skip already-executed actions from the beginning of the plan
-        if hasattr(self, "_reconstruct_plan"):
-            # We could rebuild schedule for remaining actions, but for simplicity
-            # just return the remaining plan without schedule
-            pass
-
-        self.stats.plan_length = len(remaining_plan)
-        self.stats.execution_time = time.time() - start_time
-
-        self._log(logging.INFO, "\n" + "=" * 50)
-        self._log(logging.INFO, "CONTINUED PLAN GENERATION COMPLETE")
-        self._log(logging.INFO, "=" * 50)
-
-        self._log(
-            logging.INFO,
-            f"\n[SUCCESS] Found remaining plan with {len(remaining_plan)} actions",
-        )
-        self._log(logging.INFO, "\nPLAN STEPS:")
-        for i, action_name in enumerate(remaining_plan, 1):
-            self._log(logging.INFO, f"  {i}. {action_name}")
-        self._display_statistics()
-        self._trigger_hook("on_plan_found", plan=remaining_plan, stats=self.stats)
-
-        return PlanResult(
-            plan=remaining_plan,
-            message=f"[SUCCESS] Found remaining plan with {len(remaining_plan)} actions",
-        )
+        return self._finish_continue_plan(plan, executed_actions, start_time)
 
     async def async_generate_plan(
         self,
@@ -799,26 +731,123 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        _validate_time_budget(time_budget)
-        import time
-
-        self._print_header(goal)
-        start_time = time.time()
-        self.stats = PlanStats()
-        self.stats.budget_limit = time_budget
-        h_fn = heuristic_fn or self.heuristic_fn
-
-        world_state, goal = self._validate_and_convert(world_state, goal, max_depth)
+        world_state, goal, h_fn, start_time = self._prepare_plan(
+            world_state, goal, max_depth, heuristic_fn, time_budget
+        )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
 
         deadline = time.monotonic() + time_budget if time_budget is not None else None
+
         plan, schedule = await self._async_find_plan(
             world_state, goal, max_depth, h_fn, deadline
         )
         return self._finalize_plan_generation(plan, schedule, start_time)
+
+    def _finish_continue_plan(
+        self, plan: Plan | None, executed_actions: list[str], start_time: float
+    ) -> PlanResult:
+        """Strip the executed prefix and finalize a continued plan.
+
+        Shared by :meth:`continue_plan` and :meth:`async_continue_plan`.
+        The schedule of the fresh plan is deliberately not carried over:
+        the remaining steps are returned without one, as before.
+        """
+        if not plan:
+            return self._finalize_plan_generation([], None, start_time)
+
+        # Filter out already executed actions from the beginning of the plan.
+        # Only a leading run matching the executed sequence in order is
+        # stripped: executed actions that are not a prefix of the fresh
+        # plan are left alone so needed later steps are never dropped.
+        remaining_plan = list(plan)
+        for executed_name in executed_actions:
+            if remaining_plan and remaining_plan[0] == executed_name:
+                remaining_plan.pop(0)
+            else:
+                break
+
+        if not remaining_plan:
+            self.stats.execution_time = time.time() - start_time
+            return PlanResult(
+                plan=[],
+                message="✅ All executed actions complete the plan!",
+                schedule=None,
+            )
+
+        self.stats.plan_length = len(remaining_plan)
+        self.stats.execution_time = time.time() - start_time
+
+        self._log(logging.INFO, "\n" + "=" * 50)
+        self._log(logging.INFO, "CONTINUED PLAN GENERATION COMPLETE")
+        self._log(logging.INFO, "=" * 50)
+
+        self._log(
+            logging.INFO,
+            f"\n[SUCCESS] Found remaining plan with {len(remaining_plan)} actions",
+        )
+        self._log(logging.INFO, "\nPLAN STEPS:")
+        for i, action_name in enumerate(remaining_plan, 1):
+            self._log(logging.INFO, f"  {i}. {action_name}")
+        self._display_statistics()
+        self._trigger_hook("on_plan_found", plan=remaining_plan, stats=self.stats)
+
+        return PlanResult(
+            plan=remaining_plan,
+            message=f"[SUCCESS] Found remaining plan with {len(remaining_plan)} actions",
+        )
+
+    async def async_continue_plan(
+        self,
+        world_state: dict[str, Any] | WorldState,
+        goal: dict[str, Any] | Goal,
+        executed_actions: list[str],
+        max_depth: int | None = None,
+        heuristic_fn: HeuristicFn | None = None,
+        time_budget: float | None = None,
+    ) -> PlanResult:
+        """Asynchronously continue planning from a checkpoint.
+
+        Async twin of :meth:`continue_plan`: same prefix stripping and
+        finalization, with the search driven through the async search
+        driver so coroutine effects are awaited during planning.
+
+        Args:
+            world_state: The current state of the world (after executing actions)
+            goal: The goal to achieve
+            executed_actions: List of action names that have already been executed
+            max_depth: Optional maximum depth for the search
+            heuristic_fn: Optional custom heuristic function for this plan
+            time_budget: Optional wall-clock budget in seconds for the search.
+                Behaves exactly as in :meth:`generate_plan`.
+
+        Returns:
+            PlanResult with the remaining plan steps
+
+        Raises:
+            TypeError: If the inputs have invalid types.
+            ValueError: If the inputs are invalid.
+            Exception: Any error from predicates, providers, or hooks
+                propagates -- planning fails loudly instead of returning
+                an empty result.
+        """
+        world_state, goal, h_fn, start_time = self._prepare_plan(
+            world_state, goal, max_depth, heuristic_fn, time_budget
+        )
+
+        if goal.is_satisfied(world_state):
+            self.stats.execution_time = time.time() - start_time
+            return PlanResult(plan=[], message="✅ Goal is already satisfied!")
+
+        deadline = time.monotonic() + time_budget if time_budget is not None else None
+
+        # Find plan from current state
+        plan, schedule = await self._async_find_plan(
+            world_state, goal, max_depth, h_fn, deadline
+        )
+        return self._finish_continue_plan(plan, executed_actions, start_time)
 
     def _print_header(self, goal: Goal | dict[str, Any]) -> None:
         """Print planning header information."""
@@ -916,15 +945,18 @@ class Planner:
             all_actions.extend(provider.provide_actions(state, goal))
         return all_actions
 
-    def _find_plan(
+    def _search_gen(
         self,
         world_state: WorldState,
         goal: Goal,
         max_depth: int | None,
         heuristic_fn: HeuristicFn | None,
         deadline: float | None = None,
-    ) -> tuple[Plan, Schedule | None]:
-        """Internal method to find a plan using A* search.
+    ) -> Generator[_ActionStep, Any, tuple[Plan, Schedule | None]]:
+        """The one A* search loop, as a generator core.
+
+        Yields each action application to the sync or async driver;
+        the driver sends the resulting state back in.
 
         Args:
             deadline: Optional ``time.monotonic()`` timestamp; when set, the
@@ -933,10 +965,6 @@ class Planner:
                 ``stats.budget_exhausted``, and returns no plan. ``None``
                 disables the checks entirely.
         """
-        import time
-
-        logger.info("Planning to achieve goal: %s", goal)
-
         # Clear previous search graph
         self._search_graph_nodes = {}
         self._search_graph_edges = []
@@ -988,7 +1016,7 @@ class Planner:
                     continue
 
                 self.stats.nodes_expanded += 1
-                new_state = action.apply(current_node.state)
+                new_state = yield _ActionStep(action, current_node.state)
                 # A single slow expansion can overrun the budget on its own;
                 # the post-apply check keeps the bound meaningful there too.
                 if deadline is not None and time.monotonic() >= deadline:
@@ -1041,6 +1069,25 @@ class Planner:
                 )
 
         return [], None
+
+    def _find_plan(
+        self,
+        world_state: WorldState,
+        goal: Goal,
+        max_depth: int | None,
+        heuristic_fn: HeuristicFn | None,
+        deadline: float | None = None,
+    ) -> tuple[Plan, Schedule | None]:
+        """Sync driver for :meth:`_search_gen`; see its ``deadline`` semantics."""
+        logger.info("Planning to achieve goal: %s", goal)
+
+        def perform(step: _ActionStep) -> WorldState:
+            return step.action.apply(step.state)
+
+        return _drive_sync(
+            self._search_gen(world_state, goal, max_depth, heuristic_fn, deadline),
+            perform,
+        )
 
     async def _async_find_plan(
         self,
@@ -1050,120 +1097,16 @@ class Planner:
         heuristic_fn: HeuristicFn | None,
         deadline: float | None = None,
     ) -> tuple[Plan, Schedule | None]:
-        """Asynchronously find a plan using A* search.
-
-        Args:
-            deadline: Optional ``time.monotonic()`` timestamp; same semantics
-                as in :meth:`_find_plan`. The checks are synchronous and cheap,
-                so no extra awaits are introduced.
-        """
-        import time
-
+        """Async driver for :meth:`_search_gen`; same ``deadline`` semantics."""
         logger.info("Async planning to achieve goal: %s", goal)
 
-        # Clear previous search graph
-        self._search_graph_nodes = {}
-        self._search_graph_edges = []
-        self._search_graph_max_depth = 0
+        async def perform(step: _ActionStep) -> WorldState:
+            return await step.action.async_apply(step.state)
 
-        start_node = Node(world_state, None, goal, heuristic_fn=heuristic_fn)
-        start_id = id(start_node)
-        self._search_graph_nodes[start_id] = {
-            "id": start_id,
-            "state": start_node.state.get_state(),
-            "g": start_node.g_score,
-            "h": start_node.h_score,
-            "f": start_node.f_score,
-            "parent": None,
-            "action": None,
-        }
-        frontier: list[tuple[float, int, Node]] = []
-        # Monotonic tiebreak: entries with equal f-score expand in insertion
-        # order, so repeated searches return identical plans. (id(node) was
-        # nondeterministic: freed addresses get reused across runs.)
-        tiebreak = itertools.count()
-        heapq.heappush(frontier, (start_node.f_score, next(tiebreak), start_node))
-
-        g_scores: dict[StateKey, float] = {hash(world_state): 0}
-        iteration = 0
-
-        while frontier and iteration < self.max_iterations:
-            # Wall-clock bound, checked before the count bound so a tie
-            # inside one iteration deterministically reports the budget.
-            if deadline is not None and time.monotonic() >= deadline:
-                self.stats.budget_exhausted = True
-                return [], None
-            iteration += 1
-            self.stats.nodes_visited += 1
-            _, _, current_node = heapq.heappop(frontier)
-
-            if goal.is_satisfied(current_node.state):
-                plan, schedule = self._reconstruct_plan(current_node)
-                return plan, schedule
-
-            current_state_key = hash(current_node.state)
-            if current_node.g_score > g_scores.get(current_state_key, float("inf")):
-                continue
-
-            self._trigger_hook("on_node_expanded", node=current_node)
-            for action in self._get_all_available_actions(current_node.state, goal):
-                if not action.is_applicable(current_node.state):
-                    continue
-
-                self.stats.nodes_expanded += 1
-                new_state = await action.async_apply(current_node.state)
-                # A single slow expansion can overrun the budget on its own;
-                # the post-apply check keeps the bound meaningful there too.
-                if deadline is not None and time.monotonic() >= deadline:
-                    self.stats.budget_exhausted = True
-                    return [], None
-                new_state_key = hash(new_state)
-                action_cost = self._get_scalar_cost(action)
-                tentative_g_score = current_node.g_score + action_cost
-
-                if tentative_g_score >= g_scores.get(new_state_key, float("inf")):
-                    continue
-
-                new_node = Node(
-                    new_state, current_node, goal, action, heuristic_fn=heuristic_fn
-                )
-                new_node.g_score = tentative_g_score
-                # Node.__init__ computed f from its own g-score estimate; the
-                # planner's weighted scalar cost above replaces it, so f must
-                # be recomputed to keep heap ordering correct.
-                new_node.f_score = new_node.g_score + new_node.h_score
-
-                # Respect the max_depth limit for nodes added to the frontier
-                if max_depth is not None and new_node.depth() > max_depth:
-                    continue
-
-                g_scores[new_state_key] = tentative_g_score
-                heapq.heappush(frontier, (new_node.f_score, next(tiebreak), new_node))
-
-                # Track in search graph
-                new_id = id(new_node)
-                self._search_graph_max_depth = max(
-                    self._search_graph_max_depth, new_node.depth()
-                )
-                self._search_graph_nodes[new_id] = {
-                    "id": new_id,
-                    "state": new_node.state.get_state(),
-                    "g": new_node.g_score,
-                    "h": new_node.h_score,
-                    "f": new_node.f_score,
-                    "parent": id(current_node),
-                    "action": action.name,
-                }
-                self._search_graph_edges.append(
-                    {
-                        "from": id(current_node),
-                        "to": new_id,
-                        "action": action.name,
-                        "cost": action_cost,
-                    }
-                )
-
-        return [], None
+        return await _drive_async(
+            self._search_gen(world_state, goal, max_depth, heuristic_fn, deadline),
+            perform,
+        )
 
     def _reconstruct_plan(self, node: Node) -> tuple[Plan, Schedule | None]:
         """Reconstruct the plan and schedule from the goal node back to the start."""

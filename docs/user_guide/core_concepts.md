@@ -44,7 +44,7 @@ For continuous agents, the system operates in a loop:
 - **Depth limiting**: `max_depth` parameter to limit search depth.
 - **Hooks**: `on_node_expanded`, `on_plan_found`, `on_search_failed` for observability.
 - **Search graph**: `Planner.get_search_graph()` exposes nodes, edges, and metadata for visualization/analysis.
-- **Incremental replanning**: `continue_plan()` resumes from a checkpoint with already-executed actions.
+- **Incremental replanning**: `continue_plan()` resumes from a checkpoint with already-executed actions (async: `async_continue_plan()`).
 
 ### 6. Temporal & Multi-dimensional Planning
 
