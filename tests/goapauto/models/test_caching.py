@@ -20,7 +20,6 @@ import pytest
 from typesafe_sdk import TypeSafeAPITimeoutError
 
 from goapauto.models.caching import (
-    AsyncSensor,
     CachePolicy,
     CachingSensor,
     SensorHealth,
@@ -1095,8 +1094,8 @@ class TestManagerHealth:
         assert [h.name for h in manager.health()] == ["one", "two"]
 
 
-class FakeAsyncSensor:
-    """Minimal AsyncSensor for the slim async seam."""
+class FakeAsyncSensor(Sensor):
+    """Minimal async Sensor for the slim async seam."""
 
     name = "async-sensor"
 
@@ -1104,20 +1103,28 @@ class FakeAsyncSensor:
         self._output = output
         self.calls = 0
 
+    def sense(self) -> dict[str, Any]:
+        return dict(self._output)
+
     async def asense(self):
         self.calls += 1
         return dict(self._output)
 
     async def asense_detailed(self):
         values = await self.asense()
+        from goapauto.models.caching import SensorReport
+
         return SensorReport(values=values, meta={}, sensor=self.name)
 
 
-class AsyncOnlySensor:
+class AsyncOnlySensor(Sensor):
     name = "async-only"
 
     def __init__(self, output):
         self._output = output
+
+    def sense(self) -> dict[str, Any]:
+        return dict(self._output)
 
     async def asense(self):
         return dict(self._output)
@@ -1178,16 +1185,15 @@ class TestAsyncSeam:
         with pytest.raises(TypeError, match=r"neither asense\(\) nor sense\(\)"):
             await manager.aupdate_state_detailed(WorldState())
 
-    async def test_async_sensor_protocol_runtime_checkable(self):
-        assert isinstance(FakeAsyncSensor({"a": 1}), AsyncSensor)
-        assert not isinstance(ScriptedSensor({"a": 1}), AsyncSensor)
-
     async def test_async_failure_propagates(self):
-        class FailingAsync:
+        class FailingAsync(Sensor):
             name = "failing"
 
             async def asense(self):
                 raise RuntimeError("async boom")
+
+            def sense(self) -> dict[str, Any]:
+                return {}
 
         manager = SensorManager([FailingAsync()])
         with pytest.raises(RuntimeError, match="async boom"):

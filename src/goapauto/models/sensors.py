@@ -15,6 +15,11 @@ class Sensor(ABC):
 
     Sensors are used to perceive the environment and update the
     WorldState with current data.
+
+    The base class provides default implementations for optional methods
+    (sense_detailed, health, diagnostics, last_report, asense, asense_detailed)
+    that work for plain sensors without caching. Subclasses with caching
+    (e.g., CachingSensor, JudgmentSensor) should override these methods.
     """
 
     # Optional human-readable name; health reports and detailed payloads use
@@ -29,6 +34,80 @@ class Sensor(ABC):
             A dictionary of state updates
         """
         pass
+
+    def sense_detailed(self) -> SensorReport:
+        """Return a detailed sensor report with per-key provenance.
+
+        Default implementation synthesizes a FRESH report from sense().
+        Sensors with caching should override this.
+        """
+        from goapauto.models.caching import SensorReport, Staleness, ValueMeta
+
+        name = self.name or type(self).__name__
+        now = time.monotonic()
+        values = self.sense()
+        return SensorReport(
+            values=dict(values),
+            meta={
+                key: ValueMeta(
+                    age_seconds=0.0,
+                    staleness=Staleness.FRESH,
+                    source=name,
+                    as_of_monotonic=now,
+                )
+                for key in values
+            },
+            sensor=name,
+        )
+
+    def health(self) -> SensorHealth:
+        """Current band/health view over the cache; never raises.
+
+        Default implementation returns FRESH for plain sensors.
+        Sensors with caching should override this.
+        """
+        from goapauto.models.caching import SensorHealth
+
+        return SensorHealth(
+            name=self.name or type(self).__name__,
+            status="fresh",
+            last_success_age=None,
+            stale_keys=(),
+            dead_keys=(),
+            error=None,
+        )
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Queryable sensor summary for hosts; never raises.
+
+        Default implementation returns empty dict for plain sensors.
+        Sensors with caching should override this.
+        """
+        return {}
+
+    def last_report(self) -> SensorReport | None:
+        """Most recent report, or None before the first report-producing call.
+
+        Default implementation returns None for plain sensors.
+        Sensors with caching should override this.
+        """
+        return None
+
+    async def asense(self) -> dict[str, Any]:
+        """Asynchronously perceive the environment.
+
+        Default implementation runs sense() inline. Subclasses with true
+        async I/O should override this.
+        """
+        return self.sense()
+
+    async def asense_detailed(self) -> SensorReport:
+        """Asynchronously return a detailed sensor report.
+
+        Default implementation runs sense_detailed() inline. Subclasses with
+        true async I/O should override this.
+        """
+        return self.sense_detailed()
 
 
 class SensorManager:
@@ -94,21 +173,8 @@ class SensorManager:
         entries: list[SensorHealth] = []
         for sensor in self.sensors:
             name = sensor.name or type(sensor).__name__
-            health_of = getattr(sensor, "health", None)
             try:
-                if callable(health_of):
-                    entries.append(health_of())
-                else:
-                    entries.append(
-                        SensorHealth(
-                            name=name,
-                            status="fresh",
-                            last_success_age=None,
-                            stale_keys=(),
-                            dead_keys=(),
-                            error=None,
-                        )
-                    )
+                entries.append(sensor.health())
             except Exception as exc:  # noqa: BLE001 - health must not raise
                 entries.append(
                     SensorHealth(
@@ -145,10 +211,7 @@ class SensorManager:
 
     @staticmethod
     def _sense_report(sensor: Sensor) -> SensorReport:
-        sense_detailed = getattr(sensor, "sense_detailed", None)
-        if callable(sense_detailed):
-            return sense_detailed()
-        return _live_report(sensor, sensor.sense())
+        return sensor.sense_detailed()
 
 
 def _sensor_name(sensor: Sensor) -> str:
@@ -185,15 +248,16 @@ async def _asense_values(sensor: Sensor) -> dict[str, Any]:
     asense = getattr(sensor, "asense", None)
     if callable(asense):
         return await asense()
-    if callable(getattr(sensor, "sense", None)):
-        return sensor.sense()
+    sense = getattr(sensor, "sense", None)
+    if callable(sense):
+        return sense()
     raise TypeError(
         f"Sensor {type(sensor).__name__!r} implements neither asense() nor sense()."
     )
 
 
 async def _asense_report(sensor: Sensor) -> SensorReport:
-    """Prefer ``asense_detailed()``, then ``asense()``, then sync reads."""
+    """Return a detailed sensor report asynchronously."""
     asense_detailed = getattr(sensor, "asense_detailed", None)
     if callable(asense_detailed):
         return await asense_detailed()
@@ -203,8 +267,9 @@ async def _asense_report(sensor: Sensor) -> SensorReport:
     sense_detailed = getattr(sensor, "sense_detailed", None)
     if callable(sense_detailed):
         return sense_detailed()
-    if callable(getattr(sensor, "sense", None)):
-        return _live_report(sensor, sensor.sense())
+    sense = getattr(sensor, "sense", None)
+    if callable(sense):
+        return _live_report(sensor, sense())
     raise TypeError(
         f"Sensor {type(sensor).__name__!r} implements neither asense() nor sense()."
     )

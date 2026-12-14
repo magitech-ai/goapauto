@@ -28,12 +28,11 @@ import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 from goapauto.models.sensors import Sensor
 
 __all__ = [
-    "AsyncSensor",
     "CachePolicy",
     "CachingSensor",
     "SensorHealth",
@@ -117,17 +116,6 @@ class SensorHealth:
     stale_keys: tuple[str, ...]
     dead_keys: tuple[str, ...]
     error: str | None
-
-
-@runtime_checkable
-class AsyncSensor(Protocol):
-    """Structural type for sensors whose read is a coroutine."""
-
-    name: str | None
-    ...
-
-    async def asense(self) -> dict[str, Any]: ...
-    async def asense_detailed(self) -> SensorReport: ...
 
 
 _RANK = {Staleness.FRESH: 0, Staleness.STALE: 1, Staleness.DEAD: 2}
