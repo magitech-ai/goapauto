@@ -17,17 +17,20 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from goapauto.models.caching import (
     CachePolicy,
     SensorHealth,
     SensorReport,
+    Staleness,
     StalePolicy,
+    ValueMeta,
     _contains_nan,
     _PerKeyCache,
 )
 from goapauto.models.goal import Goal
+from goapauto.models.goal_arbitrator import PriorityGoalStrategy
 from goapauto.models.sensors import Sensor
 from goapauto.models.worldstate import WorldState
 
@@ -45,6 +48,7 @@ __all__ = [
     "JudgmentResponse",
     "Judge",
     "JudgmentError",
+    "GateDecision",
     "JudgmentCallRecord",
     "JudgmentStats",
     "JudgmentSensor",
@@ -184,8 +188,101 @@ class JudgmentError(Exception):
 
 
 @dataclass(frozen=True)
+class GateDecision:
+    """One confidence-gate outcome for a single question (sensor) or pick.
+
+    ``decision`` is ``"proceed"`` or ``"blocked"``; ``reason`` explains why
+    (``"passed"`` | ``"low_confidence"`` | ``"absent_confidence"``);
+    ``fallback`` names what happened instead of trusting the value
+    (``"drop"`` for a dropped sensor update, ``"first"``/``"priority"``
+    for a strategy fallback, ``None`` when the value was trusted).
+    Invariants are enforced at construction: blocked iff low_confidence,
+    fallback set iff blocked, confidence None iff absent_confidence.
+    """
+
+    question: str
+    key: str | None
+    confidence: float | None
+    threshold: float
+    decision: Literal["proceed", "blocked"]
+    reason: Literal["passed", "low_confidence", "absent_confidence"]
+    fallback: Literal["drop", "first", "priority"] | None
+
+    def __post_init__(self) -> None:
+        if (self.decision == "blocked") != (self.reason == "low_confidence"):
+            raise ValueError(
+                "GateDecision invariant violated: decision='blocked' iff "
+                f"reason='low_confidence' (got {self.decision!r}, {self.reason!r})."
+            )
+        if (self.fallback is None) != (self.decision == "proceed"):
+            raise ValueError(
+                "GateDecision invariant violated: fallback is None iff "
+                f"decision='proceed' (got {self.fallback!r}, {self.decision!r})."
+            )
+        if (self.confidence is None) != (self.reason == "absent_confidence"):
+            raise ValueError(
+                "GateDecision invariant violated: confidence is None iff "
+                f"reason='absent_confidence' (got {self.confidence!r}, "
+                f"{self.reason!r})."
+            )
+        if not 0.0 <= self.threshold <= 1.0:
+            raise ValueError(
+                f"GateDecision threshold must be in [0.0, 1.0], got {self.threshold!r}."
+            )
+        if self.confidence is not None and not 0.0 <= self.confidence <= 1.0:
+            raise ValueError(
+                "GateDecision confidence must be in [0.0, 1.0], "
+                f"got {self.confidence!r}."
+            )
+
+
+@dataclass(frozen=True)
+class _GateInfo:
+    """Internal carrier: one call's gate outcomes, shared by sensor/strategy."""
+
+    decisions: tuple[GateDecision, ...] = ()
+    gating_enabled: bool = False
+    blocked_questions: tuple[str, ...] = ()
+    unknown_confidence_questions: tuple[str, ...] = ()
+    fully_gated: bool = False
+    gated_pick: bool = False
+    confidence_absent: bool = False
+    pick_label: str | None = None
+    label_matched: bool = True
+    fallback_reason: Literal["error", "unknown_label", "low_confidence"] | None = None
+
+
+def _validate_threshold(value: float, name: str) -> float:
+    """Fail-fast threshold check: a float in [0.0, 1.0]; NaN fails the range."""
+    if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be a float in [0.0, 1.0], got {value!r}.")
+    return value
+
+
+def _worst_band_value(meta: Mapping[str, ValueMeta]) -> str:
+    """Worst staleness band in a served report, as a telemetry value."""
+    rank = {Staleness.FRESH: 0, Staleness.STALE: 1, Staleness.DEAD: 2}
+    worst_rank = 0
+    for entry in meta.values():
+        band_rank = rank[entry.staleness]
+        if band_rank > worst_rank:
+            worst_rank = band_rank
+    return ("fresh", "stale", "dead")[worst_rank]
+
+
+# Sentinel returned by gating validation for a dropped (below-threshold) answer.
+_GATED = object()
+
+
+@dataclass(frozen=True)
 class JudgmentCallRecord:
-    """Telemetry for one attempted judgment call."""
+    """Telemetry for one attempted judgment call.
+
+    Gate fields describe confidence gating for this call: sensor records
+    carry ``gate_decisions`` per mapped question; strategy records carry
+    the single-pick outcome (``gated``, ``confidence_absent``,
+    ``pick_label``, ``label_matched``, ``fallback_reason``).
+    """
 
     source: str
     backend: str
@@ -194,6 +291,18 @@ class JudgmentCallRecord:
     output_tokens: int | None = None
     error: str | None = None
     stale_cache_hit: bool = False
+    gate_decisions: tuple[GateDecision, ...] = ()
+    gated_questions: tuple[str, ...] = ()
+    unknown_confidence_questions: tuple[str, ...] = ()
+    gating_enabled: bool = False
+    fully_gated: bool = False
+    gated: bool = False
+    confidence_absent: bool = False
+    pick_label: str | None = None
+    label_matched: bool = True
+    fallback_reason: Literal["error", "unknown_label", "low_confidence"] | None = None
+    staleness: str = "fresh"
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +312,8 @@ class JudgmentStats:
     calls: int = 0
     errors: int = 0
     stale_cache_hits: int = 0
+    total_latency_ms: float = 0.0
+    gated: int = 0
 
 
 def _json_safe(value: Any) -> Any:
@@ -221,7 +332,7 @@ def _json_safe(value: Any) -> Any:
 class JudgmentSensor(Sensor):
     """Sense the world through any ``Judge`` backend.
 
-    Cache behavior mirrors the frozen 0.5.0 JevSensor exactly: the first call
+    Cache behavior mirrors the frozen 0.5.0 behavior exactly: the first call
     judges; a changed observation (when ``resense_on_change``) or an elapsed
     ``min_interval`` re-judges; ``min_interval=0`` re-judges every call; the
     cache updates atomically after success; ``sense()`` and ``judge()`` share
@@ -235,6 +346,16 @@ class JudgmentSensor(Sensor):
     ``last_report()`` expose the per-key provenance; ``name`` labels the
     sensor in reports; ``observation_fingerprint`` is an optional
     change-detector used instead of raw observation comparison.
+
+    Confidence gating is opt-in: ``confidence_threshold`` (all questions)
+    and/or ``confidence_thresholds`` (per question name) drop answers
+    whose reported confidence falls below the effective threshold from
+    the update (their cached entries keep the previous value and age).
+    Answers with no reported confidence — including every ``NoulQuestion``
+    answer — always proceed and are flagged ``absent_confidence`` in
+    telemetry. Corrupt confidences (NaN, outside [0, 1], not a number)
+    fail loud, but only for questions a threshold actually applies to;
+    ungated confidences are never read or validated.
     """
 
     def __init__(
@@ -251,6 +372,8 @@ class JudgmentSensor(Sensor):
         stale_policy: StalePolicy = StalePolicy.KEEP_FLAGGED,
         name: str | None = None,
         observation_fingerprint: Callable[[Mapping[str, Any]], Any] | None = None,
+        confidence_threshold: float | None = None,
+        confidence_thresholds: dict[str, float] | None = None,
     ) -> None:
         # Assigned before the question loop below reuses ``name`` as a loop
         # variable; the parameter must not be shadowed.
@@ -279,6 +402,40 @@ class JudgmentSensor(Sensor):
             max_stale=max_stale,
             stale_policy=stale_policy,
         )
+        # Confidence gating is opt-in: no threshold anywhere means the
+        # gate never runs and confidence is never read or validated.
+        self._confidence_threshold = (
+            _validate_threshold(confidence_threshold, "confidence_threshold")
+            if confidence_threshold is not None
+            else None
+        )
+        per_question: dict[str, float] = {}
+        if confidence_thresholds:
+            for qname, value in confidence_thresholds.items():
+                if qname not in resolved:
+                    raise ValueError(
+                        f"Confidence threshold for unknown question {qname!r}: "
+                        "thresholds are keyed by question name (the keys of "
+                        "`questions`), not by mapped state key."
+                    )
+                if value is None:
+                    raise ValueError(
+                        f"Confidence threshold for question {qname!r} must be a "
+                        "float in [0.0, 1.0], got None."
+                    )
+                per_question[qname] = _validate_threshold(
+                    value, f"confidence_thresholds[{qname!r}]"
+                )
+        self._confidence_thresholds = per_question
+        effective: dict[str, float] = {}
+        for qname in resolved:
+            if qname in per_question:
+                effective[qname] = per_question[qname]
+            elif self._confidence_threshold is not None:
+                effective[qname] = self._confidence_threshold
+        self._effective_thresholds = effective
+        self._gating_enabled = bool(effective)
+        self._last_gate = _GateInfo(gating_enabled=self._gating_enabled)
         self._judge = judge
         self._observe = observe
         self._questions = dict(questions)
@@ -322,8 +479,25 @@ class JudgmentSensor(Sensor):
         )
 
     def diagnostics(self) -> dict[str, Any]:
-        """Exact design §6 payload; ``{}`` before the first report."""
-        return self._cache.diagnostics(self._last_report, time.monotonic())
+        """Queryable sensor summary for hosts; never raises.
+
+        Merges the caching diagnostics (``data_age_seconds``, ``staleness``,
+        ``dead_keys``, ``worst_staleness``) with the confidence-gating
+        summary (``gating_enabled``, ``effective_thresholds``,
+        ``gated_questions_last_call``, ``fully_gated_last_call``,
+        ``gated_total``). Before the first report only the gating keys
+        appear — there is no cache data yet.
+        """
+        merged: dict[str, Any] = {
+            "gating_enabled": self._gating_enabled,
+            "effective_thresholds": dict(self._effective_thresholds),
+            "gated_questions_last_call": list(self._last_gate.blocked_questions),
+            "fully_gated_last_call": self._last_gate.fully_gated,
+            "gated_total": self._stats.gated,
+        }
+        if isinstance(self._last_report, SensorReport):
+            merged.update(self._cache.diagnostics(self._last_report, time.monotonic()))
+        return merged
 
     def _sense_report(self) -> SensorReport:
         observation = self._observe()
@@ -348,6 +522,8 @@ class JudgmentSensor(Sensor):
             calls=self._stats.calls,
             errors=self._stats.errors,
             stale_cache_hits=self._stats.stale_cache_hits,
+            total_latency_ms=self._stats.total_latency_ms,
+            gated=self._stats.gated,
         )
 
     def close(self) -> None:
@@ -389,37 +565,62 @@ class JudgmentSensor(Sensor):
             calls=self._stats.calls + 1,
             errors=self._stats.errors,
             stale_cache_hits=self._stats.stale_cache_hits,
+            total_latency_ms=self._stats.total_latency_ms,
+            gated=self._stats.gated,
         )
         start = time.monotonic()
+        gate = _GateInfo(gating_enabled=self._gating_enabled)
         try:
             response = self._judge.judge(dict(observation), dict(self._questions))
-            values = self._extract(response, dict(self._questions))
+            values, gate = self._extract(response, dict(self._questions))
+            self._last_gate = gate
         except JudgmentError as exc:
             latency_ms = (time.monotonic() - start) * 1000.0
             self._stats = JudgmentStats(
                 calls=self._stats.calls,
                 errors=self._stats.errors + 1,
                 stale_cache_hits=self._stats.stale_cache_hits,
+                total_latency_ms=self._stats.total_latency_ms,
+                gated=self._stats.gated,
             )
             self._last_error = type(exc).__name__
+            self._last_gate = gate
             if not exc.retryable:
-                self._record_telemetry(latency_ms, exc, stale_cache_hit=False)
+                self._record_telemetry(
+                    latency_ms, exc, stale_cache_hit=False, gate=gate
+                )
                 raise
             report = self._absorb_report(exc, name)
-            self._record_telemetry(latency_ms, exc, stale_cache_hit=report is not None)
+            self._record_telemetry(
+                latency_ms,
+                exc,
+                stale_cache_hit=report is not None,
+                gate=gate,
+                staleness=_worst_band_value(report.meta) if report else "dead",
+            )
             if report is None:
                 report = SensorReport(values={}, meta={}, sensor=name)
             self._last_report = report
             return report
         latency_ms = (time.monotonic() - start) * 1000.0
         now = time.monotonic()
+        # Gated (below-threshold) keys are absent from `values`, so their
+        # cached entries keep the previous value and age (per-key merge).
         self._cache.write(values, now)
         self._last_observation = dict(observation)
         self._last_error = None
         self._record_telemetry(
-            latency_ms, None, stale_cache_hit=False, usage=response.usage
+            latency_ms,
+            None,
+            stale_cache_hit=False,
+            usage=response.usage,
+            gate=gate,
+            staleness="fresh",
+            model=response.model,
         )
-        values_out, meta = self._cache.serve(now, live_keys=values.keys(), source=name)
+        values_out, meta = self._cache.serve(
+            now, live_keys=values.keys(), source=name, only_live_keys=True
+        )
         report = SensorReport(values=values_out, meta=meta, sensor=name)
         self._last_report = report
         return report
@@ -450,6 +651,8 @@ class JudgmentSensor(Sensor):
                 calls=self._stats.calls,
                 errors=self._stats.errors,
                 stale_cache_hits=self._stats.stale_cache_hits + 1,
+                total_latency_ms=self._stats.total_latency_ms,
+                gated=self._stats.gated,
             )
             return report
         logger.error("Judgment failed with retryable error; no stale cache: %s", exc)
@@ -478,7 +681,12 @@ class JudgmentSensor(Sensor):
 
     def _extract(
         self, response: JudgmentResponse, questions: Mapping[str, Question]
-    ) -> dict[str, float | str]:
+    ) -> tuple[dict[str, float | str], _GateInfo]:
+        """Map answers onto state keys, dropping gated (below-threshold) ones.
+
+        With no effective threshold for a question, its confidence is
+        never read or validated and no gate decision is recorded.
+        """
         missing = sorted(set(questions) - set(response.answers))
         if missing:
             raise JudgmentError(
@@ -490,16 +698,57 @@ class JudgmentSensor(Sensor):
         if extra:
             logger.warning("Ignoring unexpected answers for questions: %s.", extra)
         values: dict[str, float | str] = {}
+        decisions: list[GateDecision] = []
+        blocked: list[str] = []
+        unknown: list[str] = []
         for name, state_key in self._mapping.items():
             answer = response.answers[name]
-            values[state_key] = self._validate(
-                name, self._questions[name], answer, response.backend
+            validated, decision = self._validate(
+                name,
+                state_key,
+                self._questions[name],
+                answer,
+                response.backend,
+                self._effective_thresholds.get(name),
             )
-        return values
+            if decision is not None:
+                decisions.append(decision)
+                if decision.decision == "blocked":
+                    blocked.append(name)
+                elif decision.reason == "absent_confidence":
+                    unknown.append(name)
+            if validated is not _GATED:
+                values[state_key] = validated
+        if decisions:
+            logger.info(
+                "Gating low-confidence judgments: blocked=[%s]; absent_confidence=%s",
+                ", ".join(
+                    f"{d.question!r} (confidence={d.confidence} "
+                    f"< threshold={d.threshold})"
+                    for d in decisions
+                    if d.decision == "blocked"
+                ),
+                unknown,
+            )
+        gate = _GateInfo(
+            decisions=tuple(decisions),
+            gating_enabled=self._gating_enabled,
+            blocked_questions=tuple(blocked),
+            unknown_confidence_questions=tuple(unknown),
+            fully_gated=self._gating_enabled and len(blocked) == len(self._mapping),
+        )
+        return values, gate
 
     def _validate(
-        self, name: str, question: Question, answer: Answer, backend: str
-    ) -> float | str:
+        self,
+        name: str,
+        state_key: str,
+        question: Question,
+        answer: Answer,
+        backend: str,
+        threshold: float | None,
+    ) -> tuple[Any, GateDecision | None]:
+        """Validate one answer; returns ``(value_or__GATED, decision_or_None)``."""
         if isinstance(question, ChoiceQuestion):
             if not isinstance(answer, ChoiceAnswer):
                 raise JudgmentError(
@@ -515,8 +764,10 @@ class JudgmentSensor(Sensor):
                     backend=backend,
                     retryable=False,
                 )
-            self._validate_confidence(name, answer.confidence, backend)
-            return answer.value
+            proceed, decision = self._gate_decision(
+                name, state_key, question, answer.confidence, threshold, backend
+            )
+            return (answer.value if proceed else _GATED), decision
         if not isinstance(answer, FloatAnswer):
             raise JudgmentError(
                 f"Wrong answer type for question {name!r}: expected "
@@ -546,19 +797,54 @@ class JudgmentSensor(Sensor):
                 backend=backend,
                 retryable=False,
             )
-        self._validate_confidence(name, answer.confidence, backend)
-        return value
+        proceed, decision = self._gate_decision(
+            name, state_key, question, answer.confidence, threshold, backend
+        )
+        return (value if proceed else _GATED), decision
 
     @staticmethod
-    def _validate_confidence(name: str, confidence: float | None, backend: str) -> None:
-        if confidence is not None and (
-            not isinstance(confidence, (int, float)) or not 0.0 <= confidence <= 1.0
-        ):
+    def _gate_decision(
+        name: str,
+        state_key: str,
+        question: Question,
+        confidence: float | None,
+        threshold: float | None,
+        backend: str,
+    ) -> tuple[bool, GateDecision | None]:
+        """Gate one answer's confidence; ``(proceed, decision)``.
+
+        No threshold -> ``(True, None)`` and the confidence is not even
+        validated. Noul answers never carry confidence: absent ->
+        proceed, flagged. Corrupt confidence (only reachable when a
+        threshold applies) fails loud and is never counted as gated.
+        """
+        if threshold is None:
+            return True, None
+        effective = None if isinstance(question, NoulQuestion) else confidence
+        if effective is None:
+            return True, GateDecision(
+                name, state_key, None, threshold, "proceed", "absent_confidence", None
+            )
+        if not isinstance(effective, (int, float)) or not 0.0 <= effective <= 1.0:
             raise JudgmentError(
-                f"Confidence {confidence!r} for question {name!r} out of range [0, 1].",
+                f"Confidence {effective!r} for question {name!r} is not a float "
+                "in [0.0, 1.0]; the judgment data is corrupt.",
                 backend=backend,
                 retryable=False,
             )
+        if effective < threshold:
+            return False, GateDecision(
+                name,
+                state_key,
+                effective,
+                threshold,
+                "blocked",
+                "low_confidence",
+                "drop",
+            )
+        return True, GateDecision(
+            name, state_key, effective, threshold, "proceed", "passed", None
+        )
 
     def _record_telemetry(
         self,
@@ -566,7 +852,18 @@ class JudgmentSensor(Sensor):
         error: JudgmentError | None,
         stale_cache_hit: bool,
         usage: TokenUsage | None = None,
+        gate: _GateInfo | None = None,
+        staleness: str = "fresh",
+        model: str | None = None,
     ) -> None:
+        gate = gate if gate is not None else _GateInfo()
+        self._stats = JudgmentStats(
+            calls=self._stats.calls,
+            errors=self._stats.errors,
+            stale_cache_hits=self._stats.stale_cache_hits,
+            total_latency_ms=self._stats.total_latency_ms + latency_ms,
+            gated=self._stats.gated + len(gate.blocked_questions),
+        )
         record = JudgmentCallRecord(
             source="sensor",
             backend=self.backend_name(),
@@ -575,6 +872,13 @@ class JudgmentSensor(Sensor):
             output_tokens=usage.output_tokens if usage is not None else None,
             error=_error_name(error),
             stale_cache_hit=stale_cache_hit,
+            gate_decisions=gate.decisions,
+            gated_questions=gate.blocked_questions,
+            unknown_confidence_questions=gate.unknown_confidence_questions,
+            gating_enabled=gate.gating_enabled,
+            fully_gated=gate.fully_gated,
+            staleness=staleness,
+            model=model,
         )
         self._emit_telemetry(record)
 
@@ -597,8 +901,15 @@ def _error_name(error: JudgmentError | None) -> str | None:
 class JudgmentGoalStrategy:
     """Pick a goal by asking any ``Judge`` backend one Choice question.
 
-    Retryable failures warn and fall back to the first goal; non-retryable
-    failures re-raise ``JudgmentError``.
+    Retryable failures warn and fall back per ``fallback_policy``;
+    non-retryable failures re-raise ``JudgmentError``.
+
+    Confidence gating is opt-in via ``confidence_threshold``: a pick
+    reported below the threshold is not trusted and the strategy falls
+    back instead. Corrupt confidences fail loud, but only when a
+    threshold is set; ungated confidences are never validated. A pick
+    with no reported confidence proceeds and is flagged
+    ``absent_confidence`` in telemetry.
     """
 
     def __init__(
@@ -606,6 +917,8 @@ class JudgmentGoalStrategy:
         judge: Judge,
         instructions: str = "Which goal should the agent pursue next?",
         telemetry: Callable[[JudgmentCallRecord], None] | None = None,
+        confidence_threshold: float | None = None,
+        fallback_policy: Literal["first", "priority"] = "first",
     ) -> None:
         if judge is None:
             raise TypeError(
@@ -614,6 +927,17 @@ class JudgmentGoalStrategy:
         self._judge = judge
         self._instructions = instructions
         self._telemetry = telemetry
+        self._confidence_threshold = (
+            _validate_threshold(confidence_threshold, "confidence_threshold")
+            if confidence_threshold is not None
+            else None
+        )
+        if fallback_policy not in ("first", "priority"):
+            raise ValueError(
+                "fallback_policy must be 'first' or 'priority', "
+                f"got {fallback_policy!r}."
+            )
+        self._fallback_policy = fallback_policy
         self._stats = JudgmentStats()
 
     def select(self, goals: list[Goal], state: WorldState) -> Goal | None:
@@ -632,6 +956,8 @@ class JudgmentGoalStrategy:
             calls=self._stats.calls + 1,
             errors=self._stats.errors,
             stale_cache_hits=self._stats.stale_cache_hits,
+            total_latency_ms=self._stats.total_latency_ms,
+            gated=self._stats.gated,
         )
         start = time.monotonic()
         try:
@@ -657,30 +983,131 @@ class JudgmentGoalStrategy:
                 ],
             }
             response = self._judge.judge(judge_state, {"goal": question})
-            label = self._extract_pick(response)
+            label, confidence = self._extract_pick(response)
+            if self._confidence_threshold is not None and confidence is not None:
+                if not isinstance(confidence, (int, float)) or not (
+                    0.0 <= confidence <= 1.0
+                ):
+                    raise JudgmentError(
+                        f"Confidence {confidence!r} for question 'goal' is not "
+                        "a float in [0.0, 1.0]; the judgment data is corrupt.",
+                        backend=response.backend,
+                        retryable=False,
+                    )
         except JudgmentError as exc:
             latency_ms = (time.monotonic() - start) * 1000.0
             self._stats = JudgmentStats(
                 calls=self._stats.calls,
                 errors=self._stats.errors + 1,
                 stale_cache_hits=self._stats.stale_cache_hits,
+                total_latency_ms=self._stats.total_latency_ms,
+                gated=self._stats.gated,
             )
-            self._record_telemetry(latency_ms, exc)
+            self._record_telemetry(
+                latency_ms,
+                exc,
+                gate=_GateInfo(
+                    gating_enabled=self._confidence_threshold is not None,
+                    fallback_reason=(
+                        "error" if self._confidence_threshold is not None else None
+                    ),
+                ),
+            )
             if exc.retryable:
                 logger.warning(
                     "Goal judgment failed with retryable error; "
-                    "falling back to first goal: %s",
+                    "falling back via %r policy: %s",
+                    self._fallback_policy,
                     exc,
                 )
-                return goals[0]
+                return self._fallback(goals, state)
             raise
         latency_ms = (time.monotonic() - start) * 1000.0
-        self._record_telemetry(latency_ms, None, usage=response.usage)
-        if label not in labels:
-            logger.warning(
-                "Judge selected unknown goal %r; falling back to first goal.", label
+        label_matched = label in labels
+        threshold = self._confidence_threshold
+        if threshold is None:
+            gate = _GateInfo(
+                pick_label=label,
+                label_matched=label_matched,
+                fallback_reason=None if label_matched else "unknown_label",
             )
-            return goals[0]
+        elif confidence is None:
+            gate = _GateInfo(
+                decisions=(
+                    GateDecision(
+                        question="goal",
+                        key=None,
+                        confidence=None,
+                        threshold=threshold,
+                        decision="proceed",
+                        reason="absent_confidence",
+                        fallback=None,
+                    ),
+                ),
+                gating_enabled=True,
+                confidence_absent=True,
+                pick_label=label,
+                label_matched=label_matched,
+                fallback_reason=None if label_matched else "unknown_label",
+            )
+        elif confidence < threshold:
+            gate = _GateInfo(
+                decisions=(
+                    GateDecision(
+                        question="goal",
+                        key=None,
+                        confidence=confidence,
+                        threshold=threshold,
+                        decision="blocked",
+                        reason="low_confidence",
+                        fallback=self._fallback_policy,
+                    ),
+                ),
+                gating_enabled=True,
+                blocked_questions=("goal",),
+                gated_pick=True,
+                pick_label=label,
+                label_matched=label_matched,
+                fallback_reason="low_confidence",
+            )
+        else:
+            gate = _GateInfo(
+                decisions=(
+                    GateDecision(
+                        question="goal",
+                        key=None,
+                        confidence=confidence,
+                        threshold=threshold,
+                        decision="proceed",
+                        reason="passed",
+                        fallback=None,
+                    ),
+                ),
+                gating_enabled=True,
+                pick_label=label,
+                label_matched=label_matched,
+                fallback_reason=None if label_matched else "unknown_label",
+            )
+        self._record_telemetry(
+            latency_ms, None, usage=response.usage, gate=gate, model=response.model
+        )
+        if gate.gated_pick:
+            logger.warning(
+                "Goal judgment blocked low-confidence pick %r "
+                "(confidence=%.3f < threshold=%.3f); falling back via %r policy",
+                label,
+                confidence,
+                threshold,
+                self._fallback_policy,
+            )
+            return self._fallback(goals, state)
+        if not label_matched:
+            logger.warning(
+                "Judge selected unknown goal %r; falling back via %r policy.",
+                label,
+                self._fallback_policy,
+            )
+            return self._fallback(goals, state)
         return goals[labels.index(label)]
 
     def backend_name(self) -> str:
@@ -691,13 +1118,26 @@ class JudgmentGoalStrategy:
             calls=self._stats.calls,
             errors=self._stats.errors,
             stale_cache_hits=self._stats.stale_cache_hits,
+            total_latency_ms=self._stats.total_latency_ms,
+            gated=self._stats.gated,
         )
 
     def close(self) -> None:
         self._judge.close()
 
+    def _fallback(self, goals: list[Goal], state: WorldState) -> Goal | None:
+        """Static fallback when the model pick cannot be trusted.
+
+        ``"first"`` is the historical default; ``"priority"`` delegates
+        to ``PriorityGoalStrategy`` (stable ``min``: priority ties
+        resolve to the earliest goal in list order).
+        """
+        if self._fallback_policy == "priority":
+            return PriorityGoalStrategy().select(goals, state)
+        return goals[0]
+
     @staticmethod
-    def _extract_pick(response: JudgmentResponse) -> str:
+    def _extract_pick(response: JudgmentResponse) -> tuple[str, float | None]:
         try:
             answer = response.answers["goal"]
         except KeyError:
@@ -713,14 +1153,24 @@ class JudgmentGoalStrategy:
                 backend=response.backend,
                 retryable=False,
             )
-        return answer.value
+        return answer.value, answer.confidence
 
     def _record_telemetry(
         self,
         latency_ms: float,
         error: JudgmentError | None,
         usage: TokenUsage | None = None,
+        gate: _GateInfo | None = None,
+        model: str | None = None,
     ) -> None:
+        gate = gate if gate is not None else _GateInfo()
+        self._stats = JudgmentStats(
+            calls=self._stats.calls,
+            errors=self._stats.errors,
+            stale_cache_hits=self._stats.stale_cache_hits,
+            total_latency_ms=self._stats.total_latency_ms + latency_ms,
+            gated=self._stats.gated + len(gate.blocked_questions),
+        )
         if self._telemetry is None:
             return
         record = JudgmentCallRecord(
@@ -730,6 +1180,17 @@ class JudgmentGoalStrategy:
             input_tokens=usage.input_tokens if usage is not None else None,
             output_tokens=usage.output_tokens if usage is not None else None,
             error=_error_name(error),
+            gate_decisions=gate.decisions,
+            gated_questions=gate.blocked_questions,
+            unknown_confidence_questions=gate.unknown_confidence_questions,
+            gating_enabled=gate.gating_enabled,
+            fully_gated=gate.fully_gated,
+            gated=gate.gated_pick,
+            confidence_absent=gate.confidence_absent,
+            pick_label=gate.pick_label,
+            label_matched=gate.label_matched,
+            fallback_reason=gate.fallback_reason,
+            model=model,
         )
         try:
             self._telemetry(record)

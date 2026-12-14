@@ -816,13 +816,17 @@ class TestJudgmentSensorValidation:
             sensor.sense()
 
     @pytest.mark.parametrize("bad_confidence", [-0.1, 1.1, float("nan")])
-    def test_confidence_range_enforced(self, bad_confidence):
+    def test_confidence_range_enforced_when_gated(self, bad_confidence):
+        # Corrupt confidence is validated only where a threshold applies
+        # (here: on the Choice question). Ungated confidences are never
+        # validated -- see test_judgment_gating.py.
         sensor = self._sensor_with(
             {
-                "danger": FloatAnswer(0.5, bad_confidence),
-                "threat": ChoiceAnswer("hunting"),
+                "danger": FloatAnswer(0.5),
+                "threat": ChoiceAnswer("hunting", bad_confidence),
                 "hunger": FloatAnswer(1.0),
-            }
+            },
+            confidence_threshold=0.5,
         )
         with pytest.raises(JudgmentError, match="[Cc]onfidence"):
             sensor.sense()

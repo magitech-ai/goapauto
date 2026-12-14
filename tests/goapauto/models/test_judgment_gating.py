@@ -1,9 +1,10 @@
-"""Tests for Wave 2 differentiator 04: confidence gating (design 04).
+"""Tests for confidence gating in the generic judgment layer (design 04).
 
 Gating is opt-in and fully off by default: with no threshold configured, no
-confidence attribute is read, no threshold is validated, no gate decision is
-emitted, and behavior is byte-identical to 0.5.0 (those suites pass
-unmodified).
+confidence is validated, no gate decision is emitted, and behavior is
+identical to the ungated path. These tests port the former JevSensor/
+JevGoalStrategy gating suites onto JudgmentSensor/JudgmentGoalStrategy
+(driven by FakeJudge, plus JevJudge integration at the end).
 """
 
 from __future__ import annotations
@@ -13,39 +14,36 @@ import logging
 import math
 
 import pytest
-from typesafe_sdk import (
-    Choice,
-    ChoiceAnswer,
-    Noul,
-    NoulAnswer,
-    Score,
-    ScoreAnswer,
-    SystemOneResponse,
-    Usage,
-)
 
 import goapauto
-import goapauto.models.jev as jev_module
 from goapauto import GateDecision
 from goapauto.models.goal import Goal
-from goapauto.models.jev import (
-    JevGoalStrategy,
-    JevSensor,
-    TypeSafeError,
-    _answer_confidence,
-    _CorruptConfidenceError,
+from goapauto.models.judgment import (
+    ChoiceAnswer,
+    ChoiceQuestion,
+    FloatAnswer,
+    JudgmentError,
+    JudgmentGoalStrategy,
+    JudgmentResponse,
+    JudgmentSensor,
+    NoulQuestion,
+    ScoreQuestion,
+    TokenUsage,
 )
 from goapauto.models.worldstate import WorldState
 
 QUESTIONS = {
-    "danger": Noul(instructions="Is there immediate danger?"),
-    "threat": Choice(
+    "danger": NoulQuestion(instructions="Is there immediate danger?"),
+    "threat": ChoiceQuestion(
         instructions="What is the threat doing?",
-        criteria={"hunting": "actively hunting", "resting": "at rest"},
+        choices=("hunting", "resting"),
+        descriptions={"hunting": "actively hunting", "resting": "at rest"},
     ),
-    "hunger": Score(
+    "hunger": ScoreQuestion(
         instructions="How hungry is the agent?",
-        criteria=["not hungry", "hungry", "starving"],
+        min_value=0.0,
+        max_value=2.0,
+        rubric="0 not hungry, 1 hungry, 2 starving",
     ),
 }
 MAPPING = {"danger": "danger", "threat": "threat", "hunger": "hunger"}
@@ -59,37 +57,31 @@ def _answers(
     danger_noul=0.87,
 ):
     return {
-        "danger": NoulAnswer(noul=danger_noul),
-        "threat": ChoiceAnswer(
-            choice=threat_choice,
-            confidence=threat_confidence,
-            probabilities={threat_choice: 1.0},
-        ),
-        "hunger": ScoreAnswer(
-            score=0.62,
-            confidence=hunger_confidence,
-            legend={0: "not hungry", 1: "hungry", 2: "starving"},
-            probabilities={0: 0.1, 1: 0.28, 2: 0.62},
-        ),
+        "danger": FloatAnswer(danger_noul, None),
+        "threat": ChoiceAnswer(threat_choice, threat_confidence),
+        "hunger": FloatAnswer(0.62, hunger_confidence),
     }
 
 
 def _response(**kwargs):
-    return SystemOneResponse.model_construct(
+    return JudgmentResponse(
         answers=_answers(**kwargs),
-        usage=Usage(input_tokens=10, output_tokens=5),
+        backend="fake",
+        usage=TokenUsage(input_tokens=10, output_tokens=5),
     )
 
 
-class _ScriptedClient:
-    """TypeSafeClient stub replaying scripted responses/exceptions in order."""
+class _ScriptedJudge:
+    """Judge stub replaying scripted answers/exceptions in order."""
+
+    backend = "fake"
 
     def __init__(self, script):
         self._script = list(script)
         self.calls = []
 
-    def system_one(self, observation, questions):
-        self.calls.append((observation, questions))
+    def judge(self, state, questions):
+        self.calls.append((state, questions))
         item = self._script.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -99,12 +91,12 @@ class _ScriptedClient:
         pass
 
 
-def _sensor(client, **kwargs):
-    return JevSensor(
+def _sensor(judge, **kwargs):
+    return JudgmentSensor(
+        judge,
         observe=lambda: {"x": 1},
         questions=QUESTIONS,
         mapping=MAPPING,
-        client=client,
         **kwargs,
     )
 
@@ -118,14 +110,15 @@ def _goals():
 
 
 def _strategy_response(pick="Sleep", confidence=0.9):
-    return SystemOneResponse.model_construct(
-        answers={
-            "goal": ChoiceAnswer(
-                choice=pick, confidence=confidence, probabilities={pick: 1.0}
-            )
-        },
-        usage=Usage(input_tokens=10, output_tokens=5),
+    return JudgmentResponse(
+        answers={"goal": ChoiceAnswer(pick, confidence)},
+        backend="fake",
+        usage=TokenUsage(input_tokens=10, output_tokens=5),
     )
+
+
+def _strategy(judge, **kwargs):
+    return JudgmentGoalStrategy(judge, **kwargs)
 
 
 class TestGateDecision:
@@ -161,108 +154,61 @@ class TestGateDecision:
         with pytest.raises(ValueError):
             GateDecision("q", "k", confidence, threshold, decision, reason, fallback)
 
-    def test_corrupt_error_is_a_public_typesafe_error(self):
-        assert issubclass(_CorruptConfidenceError, TypeSafeError)
-
 
 class TestThresholdValidation:
     @pytest.mark.parametrize("bad", [-0.1, 1.1, math.nan, "high"])
     def test_sensor_rejects_bad_global_threshold(self, bad):
         with pytest.raises(ValueError, match="confidence_threshold"):
-            _sensor(_ScriptedClient([]), confidence_threshold=bad)
+            _sensor(_ScriptedJudge([]), confidence_threshold=bad)
 
     @pytest.mark.parametrize("bad", [-0.1, 1.1, math.nan])
     def test_strategy_rejects_bad_threshold(self, bad):
         with pytest.raises(ValueError, match="confidence_threshold"):
-            JevGoalStrategy(client=_ScriptedClient([]), confidence_threshold=bad)
+            _strategy(_ScriptedJudge([]), confidence_threshold=bad)
 
     def test_sensor_rejects_bad_per_question_value(self):
         with pytest.raises(ValueError, match="confidence_thresholds"):
-            _sensor(_ScriptedClient([]), confidence_thresholds={"threat": 1.5})
+            _sensor(_ScriptedJudge([]), confidence_thresholds={"threat": 1.5})
 
     def test_sensor_rejects_none_per_question_value(self):
         with pytest.raises(ValueError, match="got None"):
-            _sensor(_ScriptedClient([]), confidence_thresholds={"threat": None})
+            _sensor(_ScriptedJudge([]), confidence_thresholds={"threat": None})
 
     def test_sensor_rejects_unknown_per_question_key(self):
-        with pytest.raises(TypeSafeError, match="question name"):
-            _sensor(_ScriptedClient([]), confidence_thresholds={"nope": 0.5})
+        with pytest.raises(ValueError, match="question name"):
+            _sensor(_ScriptedJudge([]), confidence_thresholds={"nope": 0.5})
 
     def test_sensor_rejects_threshold_for_unmapped_question(self):
-        with pytest.raises(TypeSafeError, match="question name"):
-            JevSensor(
+        with pytest.raises(ValueError, match="question name"):
+            JudgmentSensor(
+                _ScriptedJudge([]),
                 observe=lambda: {},
                 questions=QUESTIONS,
                 mapping={"danger": "danger", "hunger": "hunger"},
-                client=_ScriptedClient([]),
                 confidence_thresholds={"threat": 0.5},
             )
 
     def test_strategy_rejects_bad_fallback_policy(self):
         with pytest.raises(ValueError, match="fallback_policy"):
-            JevGoalStrategy(client=_ScriptedClient([]), fallback_policy="random")
+            _strategy(_ScriptedJudge([]), fallback_policy="random")
 
     def test_boundary_thresholds_accepted(self):
-        _sensor(_ScriptedClient([]), confidence_threshold=0.0)
-        _sensor(_ScriptedClient([]), confidence_threshold=1.0)
-        JevGoalStrategy(client=_ScriptedClient([]), confidence_threshold=0.0)
-        JevGoalStrategy(client=_ScriptedClient([]), confidence_threshold=1.0)
+        _sensor(_ScriptedJudge([]), confidence_threshold=0.0)
+        _sensor(_ScriptedJudge([]), confidence_threshold=1.0)
+        _strategy(_ScriptedJudge([]), confidence_threshold=0.0)
+        _strategy(_ScriptedJudge([]), confidence_threshold=1.0)
 
 
-class TestAnswerConfidence:
-    def test_noul_never_reads_confidence(self):
-        assert _answer_confidence(Noul(instructions="D?"), object()) is None
-
-    def test_choice_confidence_returned(self):
-        question = Choice(instructions="T?", criteria={"a": "A"})
-        answer = ChoiceAnswer(choice="a", confidence=0.7, probabilities={"a": 1.0})
-        assert _answer_confidence(question, answer) == 0.7
-
-    def test_none_confidence_means_absent(self):
-        question = Choice(instructions="T?", criteria={"a": "A"})
-        answer = ChoiceAnswer.model_construct(
-            choice="a", confidence=None, probabilities={"a": 1.0}
-        )
-        assert _answer_confidence(question, answer) is None
-
-    def test_score_confidence_returned(self):
-        answer = ScoreAnswer(
-            score=0.5,
-            confidence=0.3,
-            legend={0: "low", 1: "high"},
-            probabilities={0: 0.5, 1: 0.5},
-        )
-        assert _answer_confidence(QUESTIONS["hunger"], answer) == 0.3
-
-    @pytest.mark.parametrize("bad", [math.nan, -0.1, 1.5, "high"])
-    def test_corrupt_confidence_raises(self, bad):
-        question = Choice(instructions="T?", criteria={"a": "A"})
-        answer = ChoiceAnswer.model_construct(
-            choice="a", confidence=bad, probabilities={"a": 1.0}
-        )
-        with pytest.raises(TypeSafeError, match="not a float in"):
-            _answer_confidence(question, answer)
-
-
-class TestGatingOffByteIdentical:
+class TestGatingOff:
     def test_nan_confidence_passes_silently_when_off(self):
-        client = _ScriptedClient([_response(threat_confidence=math.nan)])
-        sensor = _sensor(client)
+        judge = _ScriptedJudge([_response(threat_confidence=math.nan)])
+        sensor = _sensor(judge)
         assert sensor.sense() == {"danger": 0.87, "threat": "hunting", "hunger": 0.62}
         assert sensor.stats().errors == 0
 
-    def test_confidence_never_derived_when_off(self, mocker):
-        spy = mocker.patch(
-            "goapauto.models.jev._answer_confidence",
-            side_effect=AssertionError("must not be called"),
-        )
-        sensor = _sensor(_ScriptedClient([_response()]))
-        sensor.sense()
-        spy.assert_not_called()
-
     def test_off_telemetry_has_no_gate_fields(self):
         records = []
-        sensor = _sensor(_ScriptedClient([_response()]), telemetry=records.append)
+        sensor = _sensor(_ScriptedJudge([_response()]), telemetry=records.append)
         sensor.sense()
         (record,) = records
         assert record.gate_decisions == ()
@@ -278,8 +224,7 @@ class TestGatingOffByteIdentical:
         assert sensor.stats().gated == 0
 
     def test_off_diagnostics(self):
-        diagnostics = _sensor(_ScriptedClient([])).diagnostics()
-        # 04 gating keys; 02 caching keys merge into the same mapping.
+        diagnostics = _sensor(_ScriptedJudge([])).diagnostics()
         assert {
             "gating_enabled": False,
             "effective_thresholds": {},
@@ -289,20 +234,33 @@ class TestGatingOffByteIdentical:
         }.items() <= diagnostics.items()
 
     def test_strategy_nan_pick_honored_when_off(self):
-        client = _ScriptedClient(
-            [_strategy_response(pick="Sleep", confidence=math.nan)]
-        )
-        strategy = JevGoalStrategy(client=client)
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=math.nan)])
+        strategy = _strategy(judge)
         goals = _goals()
         assert strategy.select(goals, WorldState(hunger=0.9)) is goals[2]
         assert strategy.stats().gated == 0
 
 
+class TestFirstCallFailure:
+    def test_first_call_retryable_failure_returns_empty(self):
+        # No successful instant yet: the failure serve finds no cache to
+        # absorb into and sense() degrades to an empty report.
+        def responder(state, questions):
+            raise JudgmentError("down", backend="fake", retryable=True)
+
+        from goapauto.testing import FakeJudge
+
+        sensor = _sensor(FakeJudge(responder=responder))
+        assert sensor.sense() == {}
+        assert sensor.stats().errors == 1
+        assert sensor.stats().stale_cache_hits == 0
+
+
 class TestSensorGating:
     def test_below_threshold_dropped_others_pass(self):
         records = []
-        client = _ScriptedClient([_response(threat_confidence=0.2)])
-        sensor = _sensor(client, confidence_threshold=0.8, telemetry=records.append)
+        judge = _ScriptedJudge([_response(threat_confidence=0.2)])
+        sensor = _sensor(judge, confidence_threshold=0.8, telemetry=records.append)
         assert sensor.sense() == {"danger": 0.87, "hunger": 0.62}
         (record,) = records
         assert [d.question for d in record.gate_decisions] == [
@@ -329,7 +287,7 @@ class TestSensorGating:
 
     def test_boundary_confidence_equal_to_threshold_passes(self):
         sensor = _sensor(
-            _ScriptedClient([_response(threat_confidence=0.8)]),
+            _ScriptedJudge([_response(threat_confidence=0.8)]),
             confidence_threshold=0.8,
         )
         assert sensor.sense()["threat"] == "hunting"
@@ -337,7 +295,7 @@ class TestSensorGating:
 
     def test_per_question_threshold_wins_over_global(self):
         sensor = _sensor(
-            _ScriptedClient([_response(threat_confidence=0.7, hunger_confidence=0.7)]),
+            _ScriptedJudge([_response(threat_confidence=0.7, hunger_confidence=0.7)]),
             confidence_threshold=0.9,
             confidence_thresholds={"threat": 0.5},
         )
@@ -348,7 +306,7 @@ class TestSensorGating:
     def test_per_question_only_threshold(self):
         records = []
         sensor = _sensor(
-            _ScriptedClient([_response(threat_confidence=0.2, hunger_confidence=0.2)]),
+            _ScriptedJudge([_response(threat_confidence=0.2, hunger_confidence=0.2)]),
             confidence_thresholds={"threat": 0.8},
             telemetry=records.append,
         )
@@ -362,7 +320,7 @@ class TestSensorGating:
     def test_zero_threshold_gates_nothing_but_enables(self):
         records = []
         sensor = _sensor(
-            _ScriptedClient([_response(threat_confidence=0.0)]),
+            _ScriptedJudge([_response(threat_confidence=0.0)]),
             confidence_threshold=0.0,
             telemetry=records.append,
         )
@@ -376,14 +334,14 @@ class TestSensorGating:
     def test_fully_gated_returns_empty_and_advances_success(self, caplog):
         questions = {"threat": QUESTIONS["threat"], "hunger": QUESTIONS["hunger"]}
         records = []
-        client = _ScriptedClient(
+        judge = _ScriptedJudge(
             [_response(threat_confidence=0.1, hunger_confidence=0.1)]
         )
-        sensor = JevSensor(
+        sensor = JudgmentSensor(
+            judge,
             observe=lambda: {"x": 1},
             questions=questions,
             mapping={"threat": "threat", "hunger": "hunger"},
-            client=client,
             confidence_threshold=0.8,
             telemetry=records.append,
         )
@@ -395,30 +353,29 @@ class TestSensorGating:
         assert sensor.diagnostics()["fully_gated_last_call"] is True
         # Success time advanced: the next failing call takes the stale-cache
         # path (warning), not the dead-cache path (error).
-        client._script.append(TypeSafeError("boom"))
-        with caplog.at_level(logging.WARNING, logger="goapauto.models.jev"):
+        judge._script.append(JudgmentError("boom", backend="fake", retryable=True))
+        with caplog.at_level(logging.WARNING, logger="goapauto.models.judgment"):
             assert sensor.sense() == {}
-        assert "reusing last judgments" in caplog.text
+        assert "reusing stale cache" in caplog.text
 
     def test_gated_key_keeps_cached_value(self):
         observations = [{"x": 1}, {"x": 2}, {"x": 3}]
-        client = _ScriptedClient(
+        judge = _ScriptedJudge(
             [
                 _response(threat_confidence=0.9),
                 _response(threat_confidence=0.1, threat_choice="resting"),
-                TypeSafeError("provider down"),
+                JudgmentError("provider down", backend="fake", retryable=True),
             ]
         )
-        sensor = JevSensor(
+        sensor = JudgmentSensor(
+            judge,
             observe=lambda: observations.pop(0),
             questions=QUESTIONS,
             mapping=MAPPING,
-            client=client,
             confidence_threshold=0.8,
         )
         assert sensor.sense() == {"danger": 0.87, "threat": "hunting", "hunger": 0.62}
         assert sensor.sense() == {"danger": 0.87, "hunger": 0.62}
-        # 02 refactor: per-key cache (value, as_of); gated key retains value.
         assert sensor._cache._entries["threat"][0] == "hunting"
         assert sensor.stats().gated == 1
         assert sensor.sense() == {"danger": 0.87, "threat": "hunting", "hunger": 0.62}
@@ -426,53 +383,55 @@ class TestSensorGating:
     def test_corrupt_confidence_raises_and_records(self):
         records = []
         sensor = _sensor(
-            _ScriptedClient([_response(threat_confidence=math.nan)]),
+            _ScriptedJudge([_response(threat_confidence=math.nan)]),
             confidence_threshold=0.8,
             telemetry=records.append,
         )
-        with pytest.raises(TypeSafeError, match="not a float in"):
+        with pytest.raises(JudgmentError, match="not a float in"):
             sensor.sense()
         (record,) = records
-        assert record.error == "_CorruptConfidenceError"
+        assert record.error == "JudgmentError"
         assert record.gate_decisions == ()
         assert record.gating_enabled is True
         assert sensor.stats().errors == 1
         assert sensor.stats().gated == 0
 
     def test_corrupt_confidence_direct_extract_raises(self):
-        sensor = _sensor(_ScriptedClient([]), confidence_threshold=0.8)
-        with pytest.raises(TypeSafeError):
-            sensor._extract(_response(threat_confidence=2.0))
+        sensor = _sensor(_ScriptedJudge([]), confidence_threshold=0.8)
+        response = JudgmentResponse(
+            answers=_answers(threat_confidence=2.0), backend="fake"
+        )
+        with pytest.raises(JudgmentError):
+            sensor._extract(response, QUESTIONS)
 
     def test_aggregated_log_line(self, caplog):
         sensor = _sensor(
-            _ScriptedClient([_response(threat_confidence=0.2)]),
+            _ScriptedJudge([_response(threat_confidence=0.2)]),
             confidence_threshold=0.8,
         )
-        with caplog.at_level(logging.INFO, logger="goapauto.models.jev"):
+        with caplog.at_level(logging.INFO, logger="goapauto.models.judgment"):
             sensor.sense()
         assert "blocked=['threat' (confidence=0.2 < threshold=0.8)]" in caplog.text
         assert "absent_confidence=['danger']" in caplog.text
 
     def test_diagnostics(self):
         observations = [{"x": 1}, {"x": 2}]
-        client = _ScriptedClient(
+        judge = _ScriptedJudge(
             [
                 _response(threat_confidence=0.2),
                 _response(threat_confidence=0.9),
             ]
         )
-        sensor = JevSensor(
+        sensor = JudgmentSensor(
+            judge,
             observe=lambda: observations.pop(0),
             questions=QUESTIONS,
             mapping=MAPPING,
-            client=client,
             confidence_threshold=0.8,
             confidence_thresholds={"hunger": 0.5},
         )
         sensor.sense()
         diagnostics = sensor.diagnostics()
-        # 04 gating keys; 02 caching keys merge into the same mapping.
         assert {
             "gating_enabled": True,
             "effective_thresholds": {"danger": 0.8, "threat": 0.8, "hunger": 0.5},
@@ -486,17 +445,17 @@ class TestSensorGating:
 
     def test_error_path_resets_last_gate_info(self):
         observations = [{"x": 1}, {"x": 2}]
-        client = _ScriptedClient(
+        judge = _ScriptedJudge(
             [
                 _response(threat_confidence=0.2),
-                TypeSafeError("down"),
+                JudgmentError("down", backend="fake", retryable=True),
             ]
         )
-        sensor = JevSensor(
+        sensor = JudgmentSensor(
+            judge,
             observe=lambda: observations.pop(0),
             questions=QUESTIONS,
             mapping=MAPPING,
-            client=client,
             confidence_threshold=0.8,
         )
         sensor.sense()
@@ -509,10 +468,8 @@ class TestSensorGating:
 class TestStrategyGating:
     def test_low_confidence_pick_falls_back_first(self):
         records = []
-        client = _ScriptedClient([_strategy_response(pick="Sleep", confidence=0.2)])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, telemetry=records.append
-        )
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=0.2)])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
         goals = _goals()
         assert strategy.select(goals, WorldState(hunger=0.9)) is goals[0]
         (record,) = records
@@ -535,16 +492,16 @@ class TestStrategyGating:
         assert strategy.stats().gated == 1
 
     def test_boundary_confidence_equal_to_threshold_honored(self):
-        client = _ScriptedClient([_strategy_response(pick="Sleep", confidence=0.8)])
-        strategy = JevGoalStrategy(client=client, confidence_threshold=0.8)
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=0.8)])
+        strategy = _strategy(judge, confidence_threshold=0.8)
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[2]
         assert strategy.stats().gated == 0
 
     def test_priority_fallback_policy(self):
-        client = _ScriptedClient([_strategy_response(pick="Sleep", confidence=0.1)])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, fallback_policy="priority"
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=0.1)])
+        strategy = _strategy(
+            judge, confidence_threshold=0.8, fallback_policy="priority"
         )
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[1]
@@ -554,26 +511,24 @@ class TestStrategyGating:
             Goal(name="A", target_state={"x": 1}, priority=1),
             Goal(name="B", target_state={"y": 1}, priority=1),
         ]
-        client = _ScriptedClient([_strategy_response(pick="B", confidence=0.1)])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, fallback_policy="priority"
+        judge = _ScriptedJudge([_strategy_response(pick="B", confidence=0.1)])
+        strategy = _strategy(
+            judge, confidence_threshold=0.8, fallback_policy="priority"
         )
         assert strategy.select(goals, WorldState()) is goals[0]
 
     def test_priority_fallback_on_provider_error(self):
-        client = _ScriptedClient([TypeSafeError("down")])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, fallback_policy="priority"
+        judge = _ScriptedJudge([JudgmentError("down", backend="fake", retryable=True)])
+        strategy = _strategy(
+            judge, confidence_threshold=0.8, fallback_policy="priority"
         )
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[1]
 
     def test_low_confidence_unknown_label(self):
         records = []
-        client = _ScriptedClient([_strategy_response(pick="Ghost", confidence=0.1)])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, telemetry=records.append
-        )
+        judge = _ScriptedJudge([_strategy_response(pick="Ghost", confidence=0.1)])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[0]
         (record,) = records
@@ -583,10 +538,8 @@ class TestStrategyGating:
 
     def test_unknown_label_high_confidence(self):
         records = []
-        client = _ScriptedClient([_strategy_response(pick="Ghost", confidence=0.9)])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, telemetry=records.append
-        )
+        judge = _ScriptedJudge([_strategy_response(pick="Ghost", confidence=0.9)])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[0]
         (record,) = records
@@ -597,14 +550,12 @@ class TestStrategyGating:
 
     def test_error_path_telemetry(self):
         records = []
-        client = _ScriptedClient([TypeSafeError("down")])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, telemetry=records.append
-        )
+        judge = _ScriptedJudge([JudgmentError("down", backend="fake", retryable=True)])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[0]
         (record,) = records
-        assert record.error == "TypeSafeError"
+        assert record.error == "JudgmentError"
         assert record.fallback_reason == "error"
         assert record.pick_label is None
         assert record.label_matched is True
@@ -614,19 +565,8 @@ class TestStrategyGating:
 
     def test_absent_confidence_proceeds_flagged(self):
         records = []
-        response = SystemOneResponse.model_construct(
-            answers={
-                "goal": ChoiceAnswer.model_construct(
-                    choice="Sleep", confidence=None, probabilities={"Sleep": 1.0}
-                )
-            },
-            usage=Usage(input_tokens=1, output_tokens=1),
-        )
-        strategy = JevGoalStrategy(
-            client=_ScriptedClient([response]),
-            confidence_threshold=0.8,
-            telemetry=records.append,
-        )
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=None)])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[2]
         (record,) = records
@@ -641,26 +581,22 @@ class TestStrategyGating:
 
     def test_corrupt_confidence_raises_after_recording(self):
         records = []
-        client = _ScriptedClient(
-            [_strategy_response(pick="Sleep", confidence=math.nan)]
-        )
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, telemetry=records.append
-        )
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=math.nan)])
+        strategy = _strategy(judge, confidence_threshold=0.8, telemetry=records.append)
         goals = _goals()
-        with pytest.raises(TypeSafeError, match="not a float in"):
+        with pytest.raises(JudgmentError, match="not a float in"):
             strategy.select(goals, WorldState())
         (record,) = records
-        assert record.error == "_CorruptConfidenceError"
+        assert record.error == "JudgmentError"
         assert record.fallback_reason == "error"
         assert record.gate_decisions == ()
         assert strategy.stats().errors == 1
         assert strategy.stats().gated == 0
 
     def test_strategy_block_log_line(self, caplog):
-        client = _ScriptedClient([_strategy_response(pick="Sleep", confidence=0.2)])
-        strategy = JevGoalStrategy(
-            client=client, confidence_threshold=0.8, fallback_policy="priority"
+        judge = _ScriptedJudge([_strategy_response(pick="Sleep", confidence=0.2)])
+        strategy = _strategy(
+            judge, confidence_threshold=0.8, fallback_policy="priority"
         )
         strategy.select(_goals(), WorldState())
         assert (
@@ -671,8 +607,8 @@ class TestStrategyGating:
 
     def test_gating_off_records_pick_facts(self):
         records = []
-        client = _ScriptedClient([_strategy_response(pick="Eat", confidence=0.9)])
-        strategy = JevGoalStrategy(client=client, telemetry=records.append)
+        judge = _ScriptedJudge([_strategy_response(pick="Eat", confidence=0.9)])
+        strategy = _strategy(judge, telemetry=records.append)
         goals = _goals()
         assert strategy.select(goals, WorldState()) is goals[1]
         (record,) = records
@@ -684,7 +620,50 @@ class TestStrategyGating:
 
 
 class TestExports:
-    def test_gate_decision_exported(self):
-        assert goapauto.GateDecision is jev_module.GateDecision
+    def test_gate_decision_exported_from_judgment(self):
+        import goapauto.models.judgment as judgment_module
+
+        assert goapauto.GateDecision is judgment_module.GateDecision
         assert "GateDecision" in goapauto.__all__
-        assert "GateDecision" in jev_module.__all__
+        assert "GateDecision" in judgment_module.__all__
+
+    def test_removed_jev_names_not_exported(self):
+        for name in (
+            "JevSensor",
+            "JevGoalStrategy",
+            "JevCallRecord",
+            "JevStats",
+            "shared_client",
+        ):
+            assert name not in goapauto.__all__
+            with pytest.raises(AttributeError):
+                getattr(goapauto, name)
+
+
+class TestJevJudgeGatingIntegration:
+    def test_low_confidence_choice_dropped_through_jevjudge(self):
+        from typesafe_sdk import ChoiceAnswer as SdkChoiceAnswer
+
+        from goapauto.models.jev import JevJudge
+        from goapauto.testing import FakeTypeSafeClient
+
+        client = FakeTypeSafeClient(
+            answers={
+                "danger": 0.87,
+                "threat": SdkChoiceAnswer(
+                    choice="hunting", confidence=0.2, probabilities={"hunting": 1.0}
+                ),
+                "hunger": 1.0,
+            }
+        )
+        sensor = JudgmentSensor(
+            JevJudge(client),
+            observe=lambda: {"x": 1},
+            questions=QUESTIONS,
+            mapping=MAPPING,
+            confidence_threshold=0.8,
+        )
+        result = sensor.sense()
+        assert "threat" not in result
+        assert result["danger"] == pytest.approx(0.87)
+        assert sensor.stats().gated == 1

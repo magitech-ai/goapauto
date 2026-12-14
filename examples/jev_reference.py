@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Jev reference loop — the canonical way to wire judgments into GOAP.
 
-One batched sensor call judges the situation, JevGoalStrategy picks the
-goal, the planner builds the plan. Jev does semantics; code does the rest.
+One batched sensor call judges the situation, JudgmentGoalStrategy (via
+a shared JevJudge) picks the goal, the planner builds the plan. Jev does
+semantics; code does the rest.
 
 Run offline (canned judgments, no API key):
     python jev_reference.py --demo
@@ -17,17 +18,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from _env import load_dotenv  # noqa: E402
-from typesafe_sdk import Noul, Score  # noqa: E402
 
 from goapauto import (  # noqa: E402
     Goal,
     GoalArbitrator,
-    JevGoalStrategy,
-    JevSensor,
+    JevJudge,
+    JudgmentGoalStrategy,
+    JudgmentSensor,
+    NoulQuestion,
     Planner,
+    ScoreQuestion,
     SensorManager,
     WorldState,
-    shared_client,
 )
 from goapauto.testing import FakeTypeSafeClient  # noqa: E402
 
@@ -36,10 +38,12 @@ load_dotenv()  # repo-root .env -> os.environ (exported vars win)
 logging.basicConfig(level=logging.WARNING)
 
 QUESTIONS = {
-    "running_late": Noul(instructions="Is the person running late?"),
-    "grogginess": Score(
+    "running_late": NoulQuestion(instructions="Is the person running late?"),
+    "grogginess": ScoreQuestion(
         instructions="How groggy is the person?",
-        criteria=["fresh", "groggy", "zombie"],
+        min_value=0.0,
+        max_value=2.0,
+        rubric="fresh, groggy, zombie",
     ),
 }
 
@@ -86,15 +90,15 @@ def get_actions():
     ]
 
 
-def run_morning(morning: dict, client) -> None:
+def run_morning(morning: dict, judge) -> None:
     telemetry_log = []
-    sensor = JevSensor(
+    sensor = JudgmentSensor(
+        judge,
         observe=lambda: morning["observation"],
         questions=QUESTIONS,
-        client=client,
         telemetry=telemetry_log.append,
     )
-    strategy = JevGoalStrategy(client=client, telemetry=telemetry_log.append)
+    strategy = JudgmentGoalStrategy(judge, telemetry=telemetry_log.append)
     arbitrator = GoalArbitrator(
         goals=[
             Goal(
@@ -154,12 +158,15 @@ def main() -> int:
     if demo:
         print("(demo mode: canned judgments, no API key needed)\n")
         for morning in MORNINGS:
-            client = FakeTypeSafeClient(answers=morning["answers"])
-            run_morning(morning, client)
+            judge = JevJudge(FakeTypeSafeClient(answers=morning["answers"]))
+            run_morning(morning, judge)
     else:
-        with shared_client() as client:  # one client for sensor + strategy
+        judge = JevJudge()  # one judge (one client) for sensor + strategy
+        try:
             for morning in MORNINGS:
-                run_morning(morning, client)
+                run_morning(morning, judge)
+        finally:
+            judge.close()
     return 0
 
 

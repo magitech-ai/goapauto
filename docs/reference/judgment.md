@@ -55,8 +55,7 @@ default, every raise site decides. Anything else propagates unchanged
 
 ## `JudgmentSensor`
 
-A `Sensor` over any `Judge`, with the same cache/staleness/telemetry
-contract as `JevSensor`: re-judges on a changed observation (when
+A `Sensor` over any `Judge`: re-judges on a changed observation (when
 `resense_on_change`) or an elapsed `min_interval`; absorbs retryable
 failures into the stale-cache path (`max_stale=0` disables reuse);
 re-raises non-retryable failures.
@@ -81,7 +80,9 @@ instance. Not thread-safe: one instance per thread.
 
 Asks the judge one `Choice` question over the goal names and returns the
 chosen goal. On retryable failure (or an unknown label) it warns and falls
-back to the first goal; on non-retryable failure it re-raises `JudgmentError`.
+back per `fallback_policy` (`"first"` by default, or `"priority"` for the
+`PriorityGoalStrategy` pick); on non-retryable failure it re-raises
+`JudgmentError`.
 
 ```python
 from goapauto import Goal, GoalArbitrator, JudgmentGoalStrategy
@@ -92,6 +93,24 @@ arbitrator = GoalArbitrator(
     strategy=JudgmentGoalStrategy(JevJudge()),
 )
 ```
+
+## Confidence gating
+
+Both generic classes gate on reported confidence when thresholds are
+configured — identical semantics for every backend. `JudgmentSensor`
+accepts `confidence_threshold` (all questions) and/or
+`confidence_thresholds` (per question name, winning over the global):
+answers below their effective threshold are dropped from the update,
+leaving the cached entry to age. `JudgmentGoalStrategy` accepts
+`confidence_threshold` plus `fallback_policy` (`"first"`/`"priority"`):
+a below-threshold pick is discarded for the fallback goal.
+
+Answers with no reported confidence — including every `NoulQuestion`
+answer — always proceed and are flagged `absent_confidence`. Corrupt
+confidences (NaN, outside `[0, 1]`, non-numeric) fail loud with a
+non-retryable `JudgmentError`, but only for questions a threshold
+applies to; ungated confidences are never validated. Every outcome is
+recorded as a `GateDecision` on the telemetry record.
 
 ## Telemetry
 
@@ -123,6 +142,13 @@ judge = FakeJudge(
         inherited_members: false
 
 ::: goapauto.models.judgment.JudgmentError
+    options:
+        show_root_heading: true
+        show_source: false
+        show_bases: false
+        inherited_members: false
+
+::: goapauto.models.judgment.GateDecision
     options:
         show_root_heading: true
         show_source: false

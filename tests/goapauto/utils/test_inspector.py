@@ -797,7 +797,7 @@ class TestJevTelemetry:
         insp.note_goal_selected(
             selected="combat",
             candidates=["combat"],
-            strategy_name="JevGoalStrategy",
+            strategy_name="JudgmentGoalStrategy",
             strategy_record_name="main",
         )
         decision = insp.why_goal()
@@ -819,7 +819,7 @@ class TestJevTelemetry:
         insp.note_goal_selected(
             selected="first",
             candidates=["first"],
-            strategy_name="JevGoalStrategy",
+            strategy_name="JudgmentGoalStrategy",
             strategy_record_name="main",
         )
         # a second selection without a record name gets no Jev detail
@@ -840,7 +840,7 @@ class TestJevTelemetry:
         insp.note_goal_selected(
             selected="two",
             candidates=["two"],
-            strategy_name="JevGoalStrategy",
+            strategy_name="JudgmentGoalStrategy",
             strategy_record_name="main",
         )
         assert insp.why_goal().jev.pick_label == "two"

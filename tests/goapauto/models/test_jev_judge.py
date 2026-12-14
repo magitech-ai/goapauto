@@ -465,7 +465,9 @@ class TestJevJudgeFailures:
         # Raised directly by the adapter: never coerced through TypeSafeError.
         assert exc_info.value.__cause__ is None
 
-    def test_invalid_confidence_rejected(self):
+    def test_confidence_carried_through_unchecked(self):
+        # JevJudge no longer range-validates confidences: validation is
+        # JudgmentSensor's gating policy (only where a threshold applies).
         from goapauto.models.jev import JevJudge
 
         def responder(state, questions):
@@ -482,15 +484,11 @@ class TestJevJudgeFailures:
             )
 
         judge = JevJudge(FakeTypeSafeClient(responder=responder))
-        with pytest.raises(JudgmentError, match="[Cc]onfidence") as exc_info:
-            judge.judge(
-                {},
-                {"threat": core.ChoiceQuestion("What?", choices=("hunting",))},
-            )
-        assert exc_info.value.retryable is False
-        assert exc_info.value.backend == "jev"
-        # Raised directly by the adapter: never coerced through TypeSafeError.
-        assert exc_info.value.__cause__ is None
+        response = judge.judge(
+            {},
+            {"threat": core.ChoiceQuestion("What?", choices=("hunting",))},
+        )
+        assert response.answers["threat"].confidence == 1.5
 
     def test_score_index_out_of_range_rejected(self):
         from goapauto.models.jev import JevJudge
