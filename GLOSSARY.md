@@ -60,10 +60,10 @@ _Avoid_: rating question
 A question answered by picking one label from a fixed set of choices.
 _Avoid_: multiple-choice question
 
-**JevSensor**:
-A Sensor that wires TypeSafe Jev judgments into WorldState perception.
-_Avoid_: (none)
+**GateDecision**:
+The outcome of confidence gating for one question or goal pick: proceed or blocked, why, and what fell back instead.
+_Avoid_: gate result, confidence verdict
 
-**JevGoalStrategy**:
-A goal-selection strategy that asks Jev which goal to pursue by name.
-_Avoid_: goal picker, goal chooser
+**JevJudge**:
+A Judge backend over TypeSafe Jev, translating core questions to SDK questions and typed answers back.
+_Avoid_: (none)

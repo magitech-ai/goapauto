@@ -39,6 +39,7 @@ from goapauto.models.judgment import (
     ChoiceAnswer,
     ChoiceQuestion,
     FloatAnswer,
+    GateDecision,
     Judge,
     JudgmentCallRecord,
     JudgmentError,
@@ -57,9 +58,7 @@ from goapauto.models.worldstate import WorldState
 
 # Jev symbols are lazy: typesafe-sdk is an optional extra ("goapauto[jev]"),
 # so importing this package must not fail when it is missing. PEP 562.
-_JEV_ATTRS = frozenset(
-    {"JevSensor", "JevGoalStrategy", "JevJudge", "TypeSafeClient", "TypeSafeError"}
-)
+_JEV_ATTRS = frozenset({"JevJudge", "TypeSafeClient", "TypeSafeError"})
 
 
 def __getattr__(name: str) -> Any:
@@ -100,14 +99,13 @@ __all__ = [
     "Answer",
     "TokenUsage",
     "JudgmentResponse",
+    "GateDecision",
     "Judge",
     "JudgmentError",
     "JudgmentCallRecord",
     "JudgmentStats",
     "JudgmentSensor",
     "JudgmentGoalStrategy",
-    "JevSensor",
-    "JevGoalStrategy",
     "JevJudge",
     "TypeSafeClient",
     "TypeSafeError",

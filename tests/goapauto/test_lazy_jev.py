@@ -26,10 +26,10 @@ class TestLazyJevImports:
             assert getattr(goapauto, name) is getattr(jev_module, name)
 
     def test_models_package_lazy_path(self):
-        """from goapauto.models import JevSensor goes through module __getattr__."""
-        from goapauto.models import JevSensor
+        """from goapauto.models import JevJudge goes through module __getattr__."""
+        from goapauto.models import JevJudge
 
-        assert JevSensor is jev_module.JevSensor
+        assert JevJudge is jev_module.JevJudge
 
     def test_lazy_set_matches_all(self):
         jev_names = {n for n in goapauto.__all__ if n in goapauto._JEV_ATTRS}
@@ -47,7 +47,7 @@ class TestLazyJevImports:
         _block_sdk(monkeypatch)
         _drop_jev(monkeypatch)
         with pytest.raises(ImportError, match=r"goapauto\[jev\]"):
-            _ = goapauto.JevSensor
+            _ = goapauto.JevJudge
 
     def test_jev_module_import_without_sdk(self, monkeypatch):
         _block_sdk(monkeypatch)
@@ -61,8 +61,10 @@ class TestLazyJevImports:
         _drop_jev(monkeypatch)
         reloaded = importlib.reload(goapauto.models)
         assert reloaded.WorldState is not None
+        # GateDecision lives in judgment.py (no SDK dependency): eager.
+        assert reloaded.GateDecision is not None
         with pytest.raises(ImportError, match=r"goapauto\[jev\]"):
-            _ = reloaded.JevSensor
+            _ = reloaded.JevJudge
 
     def test_fake_client_import_without_sdk(self, monkeypatch):
         _block_sdk(monkeypatch)

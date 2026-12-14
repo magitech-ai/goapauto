@@ -3,7 +3,8 @@
 Covers the shared cache types in ``goapauto.models.caching`` (CachePolicy,
 CachingSensor, Staleness, ValueMeta, SensorReport, SensorHealth, AsyncSensor,
 max_age, oldest_staleness), the Sensor/SensorManager coordination surface,
-and the JevSensor/JudgmentSensor migrations onto the shared cache.
+and the JudgmentSensor migrations onto the shared cache (direct and via
+JevJudge).
 
 Time is a scripted monkeypatched clock -- never real sleeps.
 """
@@ -16,7 +17,7 @@ import time
 from typing import Any
 
 import pytest
-from typesafe_sdk import Choice, Noul, Score, TypeSafeError
+from typesafe_sdk import TypeSafeAPITimeoutError
 
 from goapauto.models.caching import (
     AsyncSensor,
@@ -30,13 +31,16 @@ from goapauto.models.caching import (
     max_age,
     oldest_staleness,
 )
-from goapauto.models.jev import JevCallRecord, JevSensor
+from goapauto.models.jev import JevJudge
 from goapauto.models.judgment import (
+    ChoiceQuestion,
     FloatAnswer,
+    JudgmentCallRecord,
     JudgmentError,
     JudgmentResponse,
     JudgmentSensor,
     NoulQuestion,
+    ScoreQuestion,
     TokenUsage,
 )
 from goapauto.models.sensors import Sensor, SensorManager
@@ -68,28 +72,35 @@ class ScriptedSensor(Sensor):
         return dict(self.output)
 
 
-def jev_questions():
+def jev_core_questions():
     return {
-        "danger": Noul(instructions="Is the agent in danger?"),
-        "threat": Choice(
+        "danger": NoulQuestion(instructions="Is the agent in danger?"),
+        "threat": ChoiceQuestion(
             instructions="What is the nearest creature doing?",
-            criteria={"hunting": None, "sleeping": None},
+            choices=("hunting", "sleeping"),
         ),
-        "hunger": Score(
+        "hunger": ScoreQuestion(
             instructions="How urgent is food?",
-            criteria=["not hungry", "hungry", "starving"],
+            min_value=0.0,
+            max_value=2.0,
+            rubric="not hungry, hungry, starving",
         ),
     }
 
 
 def make_jev_sensor(clock, **kwargs):
+    """JudgmentSensor wired through JevJudge over a FakeTypeSafeClient.
+
+    (Formerly built JevSensor directly; the cache-surface behavior under
+    test is implementation-shared via _PerKeyCache either way.)
+    """
     client = FakeTypeSafeClient(
         answers={"danger": 0.5, "threat": "hunting", "hunger": 1.0}
     )
+    kwargs.setdefault("judge", JevJudge(client))
     kwargs.setdefault("observe", lambda: {"scene": "woods"})
-    kwargs.setdefault("questions", jev_questions())
-    kwargs.setdefault("client", client)
-    sensor = JevSensor(**kwargs)
+    kwargs.setdefault("questions", jev_core_questions())
+    sensor = JudgmentSensor(**kwargs)
     return sensor, client
 
 
@@ -148,24 +159,6 @@ class TestCachePolicyValidation:
         assert CachePolicy(stale_after=0.0, max_stale=30.0).stale_after == 0.0
         assert CachePolicy(stale_after=30.0, max_stale=30.0).stale_after == 30.0
         assert CachePolicy(max_stale=0.0).max_stale == 0.0
-
-    def test_jev_sensor_validates_like_policy(self):
-        _, client = make_jev_sensor(None)
-        with pytest.raises(ValueError, match="stale_after"):
-            JevSensor(
-                observe=lambda: {},
-                questions=jev_questions(),
-                client=client,
-                stale_after=40.0,
-                max_stale=30.0,
-            )
-        with pytest.raises(ValueError, match="stale_after"):
-            JevSensor(
-                observe=lambda: {},
-                questions=jev_questions(),
-                client=client,
-                stale_after=-1.0,
-            )
 
     def test_judgment_sensor_validates_like_policy(self):
         sensor, _ = make_judgment_sensor()
@@ -488,6 +481,10 @@ class TestOnChange:
         bad_report = SensorReport(values={}, meta={"a": None}, sensor="x")
         assert cache.diagnostics(bad_report, 1000.0) == {}
 
+    def test_diagnostics_none_before_first_report(self):
+        sensor = CachingSensor(ScriptedSensor({"a": 1}))
+        assert sensor.diagnostics() == {}
+
     def test_generic_sensor_diagnostics(self, clock):
         inner = ScriptedSensor({"a": 1})
         sensor = CachingSensor(
@@ -545,7 +542,7 @@ class TestLastReportLifecycle:
         assert sensor.last_report() is None
 
 
-class TestJevSensorCacheSurface:
+class TestJudgmentSensorViaJevCacheSurface:
     def test_last_report_none_before_first_sense(self, clock):
         sensor, _ = make_jev_sensor(clock)
         assert sensor.last_report() is None
@@ -558,10 +555,10 @@ class TestJevSensorCacheSurface:
         report = sensor.sense_detailed()
         assert report.values == values
         assert set(report.meta) == set(values)
-        assert report.sensor == "JevSensor"
+        assert report.sensor == "JudgmentSensor"
         for meta in report.meta.values():
             assert meta.staleness is Staleness.FRESH
-            assert meta.source == "JevSensor"
+            assert meta.source == "JudgmentSensor"
             assert meta.as_of_monotonic == pytest.approx(1000.0)
 
     def test_named_sensor_reports_name(self, clock):
@@ -588,10 +585,10 @@ class TestJevSensorCacheSurface:
 
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1010.0
         report = sensor.sense_detailed()
         assert all(m.staleness is Staleness.STALE for m in report.meta.values())
@@ -600,7 +597,7 @@ class TestJevSensorCacheSurface:
         assert health.status == "stale"
         assert set(health.stale_keys) == {"danger", "threat", "hunger"}
         assert health.dead_keys == ()
-        assert health.error == "TypeSafeError"
+        assert health.error == "JudgmentError"
         assert health.last_success_age == pytest.approx(10.0)
 
     def test_health_dead_keys(self, clock):
@@ -608,10 +605,10 @@ class TestJevSensorCacheSurface:
         sensor.sense()
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1040.0
         assert sensor.sense() == {}
         health = sensor.health()
@@ -643,10 +640,10 @@ class TestJevSensorCacheSurface:
         clock[0] = 1010.0
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         sensor.sense()
         diagnostics = sensor.diagnostics()
         # 02 caching keys present (04 gating keys merge into the same mapping).
@@ -671,10 +668,10 @@ class TestJevSensorCacheSurface:
         sensor.sense()
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1040.0
         sensor.sense()
         diagnostics = sensor.diagnostics()
@@ -693,16 +690,16 @@ class TestJevSensorCacheSurface:
         json.dumps(diagnostics)
 
 
-class TestJevSensorFingerprint:
+class TestJudgmentSensorViaJevFingerprint:
     def test_semantic_fingerprint_suppresses_resense(self, clock, mocker):
         client = FakeTypeSafeClient(
             answers={"danger": 0.5, "threat": "hunting", "hunger": 1.0}
         )
         observations = [{"x": 0.30000000000000004}, {"x": 0.3}, {"x": 0.3}]
-        sensor = JevSensor(
+        sensor = JudgmentSensor(
+            JevJudge(client),
             observe=lambda: observations.pop(0),
-            questions=jev_questions(),
-            client=client,
+            questions=jev_core_questions(),
             min_interval=60.0,
             observation_fingerprint=lambda obs: round(obs["x"], 6),
         )
@@ -770,27 +767,11 @@ class TestJevSensorFingerprint:
         assert len(client.calls) == 2
 
 
-class TestJevSensorOptInLadder:
-    def test_skip_path_serves_stale_without_counter(self, clock):
-        records = []
-        sensor, _ = make_jev_sensor(
-            clock,
-            stale_after=5.0,
-            min_interval=60.0,
-            telemetry=records.append,
-        )
-        assert sensor.sense() == {
-            "danger": 0.5,
-            "threat": "hunting",
-            "hunger": 1.0,
-        }
-        clock[0] = 1010.0  # skip path: interval not elapsed
-        values = sensor.sense()
-        assert values == {"danger": 0.5, "threat": "hunting", "hunger": 1.0}
-        report = sensor.last_report()
-        assert all(m.staleness is Staleness.STALE for m in report.meta.values())
-        assert sensor.stats().stale_cache_hits == 0
-        assert len(records) == 1  # skip path emits no new telemetry
+class TestJudgmentSensorViaJevOptInLadder:
+    # NOTE: the skip-path ladder variant of this test (Jev age-checked
+    # serve) was deleted in the Judge-seam unification: canonical
+    # JudgmentSensor skip serves without an age check, pinned by
+    # test_judgment_sensor_skip_path_no_age_check below.
 
     def test_failure_path_replay_counts_and_flags(self, clock):
         records = []
@@ -800,10 +781,10 @@ class TestJevSensorOptInLadder:
         sensor.sense()
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1010.0
         assert sensor.sense() == {
             "danger": 0.5,
@@ -824,17 +805,17 @@ class TestJevSensorOptInLadder:
         sensor.sense()
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1010.0
         assert sensor.sense() == {}  # STALE band dropped under DROP
 
 
-class TestJevCallRecordStaleness:
+class TestJudgmentCallRecordStaleness:
     def test_default_is_fresh_and_positional_compat(self):
-        record = JevCallRecord("sensor", 1.0, None, None, None, False)
+        record = JudgmentCallRecord("sensor", "fake", 1.0, None, None, None, False)
         assert record.staleness == "fresh"
 
     def test_success_records_fresh(self, clock):
@@ -849,10 +830,10 @@ class TestJevCallRecordStaleness:
         sensor.sense()
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1010.0
         sensor.sense()
         assert records[-1].stale_cache_hit is True
@@ -864,21 +845,21 @@ class TestJevCallRecordStaleness:
         sensor.sense()
         failing = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
-        sensor._client = failing
+        sensor._judge._client = failing
         clock[0] = 1010.0
         assert sensor.sense() == {}
         assert records[-1].stale_cache_hit is False
         assert records[-1].staleness == "dead"
 
     def test_strategy_records_default_fresh(self, clock):
-        from goapauto.models.jev import JevGoalStrategy
+        from goapauto.models.judgment import JudgmentGoalStrategy
 
         records = []
         client = FakeTypeSafeClient(answers={"goal": "a"})
-        strategy = JevGoalStrategy(client=client, telemetry=records.append)
+        strategy = JudgmentGoalStrategy(JevJudge(client), telemetry=records.append)
         from goapauto.models.goal import Goal
 
         strategy.select([Goal(name="a", target_state={"x": True})], WorldState())
@@ -889,7 +870,9 @@ class TestJudgmentSensorCacheSurface:
     def test_last_report_none_before_first_sense(self):
         sensor, _ = make_judgment_sensor()
         assert sensor.last_report() is None
-        assert sensor.diagnostics() == {}
+        diagnostics = sensor.diagnostics()
+        assert "data_age_seconds" not in diagnostics
+        assert diagnostics["gating_enabled"] is False
 
     def test_sense_detailed_and_health(self):
         sensor, judge = make_judgment_sensor(name="js")
@@ -925,6 +908,11 @@ class TestJudgmentSensorCacheSurface:
             "staleness",
             "dead_keys",
             "worst_staleness",
+            "gating_enabled",
+            "effective_thresholds",
+            "gated_questions_last_call",
+            "fully_gated_last_call",
+            "gated_total",
         }
         assert diagnostics["worst_staleness"] == "fresh"
 
@@ -1273,7 +1261,7 @@ class TestDefaultModeEdges:
     def test_non_typesafe_error_propagates_without_telemetry(self, clock):
         records = []
         sensor, _ = make_jev_sensor(clock, telemetry=records.append)
-        sensor._client = FakeTypeSafeClient(
+        sensor._judge._client = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
                 RuntimeError("not a TypeSafeError")
             )
@@ -1281,7 +1269,9 @@ class TestDefaultModeEdges:
         with pytest.raises(RuntimeError, match="not a TypeSafeError"):
             sensor.sense()
         assert records == []
-        assert sensor.stats().calls == 0
+        # JudgmentSensor counts the attempt before calling the judge; the
+        # unhandled RuntimeError propagates with no telemetry record.
+        assert sensor.stats().calls == 1
 
     def test_dead_retention_worldstate_keeps_last_value(self, clock):
         inner = ScriptedSensor({"a": 1})
@@ -1305,9 +1295,9 @@ class TestDefaultModeEdges:
         state = WorldState()
         manager.update_state(state)
         assert state.danger == 0.5
-        sensor._client = FakeTypeSafeClient(
+        sensor._judge._client = FakeTypeSafeClient(
             responder=lambda state, questions: (_ for _ in ()).throw(
-                TypeSafeError("boom")
+                TypeSafeAPITimeoutError(1.0)
             )
         )
         clock[0] = 1040.0

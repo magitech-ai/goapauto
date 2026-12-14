@@ -12,10 +12,10 @@ The model has three pieces:
   per-sensor introspection payloads (design §5).
 
 :class:`CachingSensor` wraps any plain :class:`~goapauto.models.sensors.Sensor`
-with a per-key TTL cache. :class:`~goapauto.models.jev.JevSensor` and
-:class:`~goapauto.models.judgment.JudgmentSensor` are built on the same
-shared per-key engine (:class:`_PerKeyCache`) rather than re-implementing
-the ladder -- one band computation, one write rule, no drift.
+with a per-key TTL cache. :class:`~goapauto.models.judgment.JudgmentSensor`
+is built on the same shared per-key engine (:class:`_PerKeyCache`) rather
+than re-implementing the ladder -- one band computation, one write rule,
+no drift.
 
 Composition rule (design §4): staleness composes by conjunction, not
 multiplication. A STALE reading never inflates a confidence; it gates it.
@@ -147,8 +147,7 @@ def _contains_nan(observation: Mapping[str, Any]) -> bool:
 class _PerKeyCache:
     """Shared per-key (value, as_of_monotonic) store and band engine.
 
-    One implementation serves :class:`CachingSensor`,
-    :class:`~goapauto.models.jev.JevSensor` and
+    One implementation serves :class:`CachingSensor` and
     :class:`~goapauto.models.judgment.JudgmentSensor` so the §3.1 ladder
     and the §3.3 write rule cannot drift between sensors.
 
