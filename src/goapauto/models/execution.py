@@ -58,9 +58,14 @@ def _drive_sync(gen: Generator[Any, Any, Any], perform: Callable[[Any], Any]) ->
     The performer executes each yielded request; its result is sent back
     into the generator. Performer exceptions are thrown back into the
     generator so its own error handling (hook rules) runs there, exactly
-    as in the former hand-written loops. Non-Exception exits
-    (KeyboardInterrupt, SystemExit, GeneratorExit, StopIteration) close
-    the generator and propagate without being thrown into it.
+    as in the former hand-written loops. A performer-raised
+    ``StopIteration`` and non-Exception exits (KeyboardInterrupt,
+    SystemExit, GeneratorExit) close the generator and propagate without
+    being thrown into it -- so for ``StopIteration`` from a handler or
+    effect, failure hooks do not fire (a declared difference from the
+    former inline loops, pinned in the seam tests). A core that catches
+    a thrown exception and returns yields its return value here; one
+    that catches and yields again hands back its next request.
     """
     try:
         request = next(gen)
@@ -75,8 +80,12 @@ def _drive_sync(gen: Generator[Any, Any, Any], perform: Callable[[Any], Any]) ->
                 raise
             # Our cores re-raise after their hook handling, so this
             # propagates; a core that caught and yielded again would
-            # hand back its next request here and the loop continues.
-            request = gen.throw(exc)
+            # hand back its next request here and the loop continues,
+            # and one that caught and returned surfaces as StopIteration.
+            try:
+                request = gen.throw(exc)
+            except StopIteration as stop:
+                return stop.value
         else:
             try:
                 request = gen.send(result)
@@ -90,7 +99,8 @@ async def _drive_async(
     """Async twin of :func:`_drive_sync`; the performer is awaited.
 
     ``asyncio.CancelledError`` closes the generator and propagates
-    without hook handling, matching the former async loops.
+    without hook handling, matching the former async loops. The
+    ``StopIteration`` rule is the same as the sync driver's.
     """
     try:
         request = next(gen)
@@ -108,8 +118,12 @@ async def _drive_async(
                 raise
             # Our cores re-raise after their hook handling, so this
             # propagates; a core that caught and yielded again would
-            # hand back its next request here and the loop continues.
-            request = gen.throw(exc)
+            # hand back its next request here and the loop continues,
+            # and one that caught and returned surfaces as StopIteration.
+            try:
+                request = gen.throw(exc)
+            except StopIteration as stop:
+                return stop.value
         else:
             try:
                 request = gen.send(result)

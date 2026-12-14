@@ -8,9 +8,20 @@ tests cross only the public seam.
 
 import pytest
 
-from goapauto import Action, Goal, PlanExecutionError, Planner, WorldState
+from goapauto import (
+    Action,
+    Goal,
+    PlanExecutionError,
+    Planner,
+    PlanResult,
+    WorldState,
+)
 from goapauto.models.actions import Increment, Unset
-from goapauto.models.execution import PlanInterruptedError
+from goapauto.models.execution import (
+    PlanInterruptedError,
+    _drive_async,
+    _drive_sync,
+)
 
 SEARCH_ACTIONS = [
     ("pickup_key", {"key_available": True}, {"has_key": True}, 2.0),
@@ -400,3 +411,159 @@ async def test_plan_execution_error_handler_skips_failure_hooks(mode: str):
     assert "on_action_failed" not in events
     assert "on_execution_failed" not in events
     assert execution.is_complete is False
+
+
+def test_sync_handler_stop_iteration_propagates_without_failure_hooks():
+    """Declared difference: sync StopIteration from a handler propagates
+    as StopIteration and does not fire failure hooks (former inline
+    loops fired them). Plain ``def`` test: inside a coroutine frame
+    PEP 479 would transform the propagated StopIteration."""
+    planner = Planner(actions_list=[("boom", {}, {"done": True}, 1.0)], verbose=False)
+    events = _record_hooks(planner)
+
+    def handler(state, action):
+        raise StopIteration
+
+    planner.register_execution_handler("boom", handler)
+    with pytest.raises(StopIteration):
+        planner.execute_plan(WorldState(done=False), ["boom"])
+    assert events == ["on_action_start"]
+
+
+def test_sync_effect_stop_iteration_surfaces_as_runtime_error():
+    """PEP 479: a sync effect raising StopIteration inside the apply
+    generator core surfaces as RuntimeError, in both drivers' homes."""
+
+    def bad_effect(value):
+        raise StopIteration
+
+    action = Action(name="bad", preconditions={}, effects={"x": bad_effect}, cost=1.0)
+    with pytest.raises(RuntimeError, match="generator raised StopIteration"):
+        action.apply(WorldState(x=1))
+
+
+async def test_async_execute_validation_errors_at_await_time():
+    planner = Planner(
+        actions_list=[("step", {"start": True}, {"end": True}, 1.0)],
+        verbose=False,
+    )
+    with pytest.raises(TypeError, match="must be a WorldState"):
+        await planner.async_execute_plan("not-a-state", ["step"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="contains no valid plan"):
+        await planner.async_execute_plan(
+            WorldState(), PlanResult(plan=None, message="None plan")
+        )
+    with pytest.raises(TypeError, match="must be a list"):
+        await planner.async_execute_plan(WorldState(), "invalid-type")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an Action or action name"):
+        await planner.async_execute_plan(WorldState(), [999])  # type: ignore[list-item]
+    with pytest.raises(KeyError, match="not found"):
+        await planner.async_execute_plan(WorldState(), ["unknown_step"])
+
+
+async def test_arun_post_loop_interrupt():
+    planner = Planner(actions_list=CONTINUE_ACTIONS, verbose=False)
+    completed: list[str] = []
+    planner.register_hook(
+        "on_execution_complete", lambda **_kw: completed.append("complete")
+    )
+    initial = WorldState(start=True, a_done=False, b_done=False, goal_reached=False)
+    execution = planner.begin_execution(initial, ["step_a", "step_b", "step_c"])
+
+    def on_complete(*, action, state):
+        if action.name == "step_c":
+            execution.interrupt("done early", source="sensor")
+
+    planner.register_hook("on_action_complete", on_complete)
+    with pytest.raises(PlanInterruptedError) as caught:
+        await execution.arun()
+    assert caught.value.remaining_actions == []
+    assert caught.value.next_action is None
+    assert completed == []
+    assert execution.is_interrupted is True
+
+
+async def test_async_continue_budget_and_all_executed():
+    planner = Planner(actions_list=CONTINUE_ACTIONS, verbose=False)
+    goal = Goal(target_state={"goal_reached": True})
+    starved = WorldState(start=True, a_done=False, b_done=False, goal_reached=False)
+    result = await planner.async_continue_plan(
+        starved, goal, executed_actions=[], time_budget=1e-6
+    )
+    assert result.plan is None
+    assert "budget" in result.message.lower()
+    assert planner.stats.budget_exhausted is True
+
+    fresh = WorldState(start=True, a_done=False, b_done=False, goal_reached=False)
+    result = await planner.async_continue_plan(
+        fresh, goal, executed_actions=["step_a", "step_b", "step_c"]
+    )
+    assert result.plan == []
+    assert "complete the plan" in result.message
+
+
+async def test_async_validation_runs_before_header(capsys):
+    planner = Planner(actions_list=[("a", {}, {"x": 1}, 1.0)], verbose=True)
+    with pytest.raises(ValueError):
+        await planner.async_generate_plan(
+            WorldState(), {"x": 1}, time_budget=float("nan")
+        )
+    assert "GOAL-ORIENTED ACTION PLANNING" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["run", "arun"])
+async def test_run_arun_unknown_and_inapplicable_terminal_states(mode: str):
+    planner = Planner(actions_list=CONTINUE_ACTIONS, verbose=False)
+    initial = WorldState(start=True, a_done=False, b_done=False, goal_reached=False)
+
+    unknown = planner.begin_execution(initial, ["nope"])
+    with pytest.raises(KeyError):
+        if mode == "run":
+            unknown.run()
+        else:
+            await unknown.arun()
+    assert unknown.is_interrupted is False
+    assert unknown.is_complete is False
+
+    failed: list[str] = []
+    planner.register_hook("on_execution_failed", lambda **_kw: failed.append("failed"))
+    inapplicable = planner.begin_execution(initial, ["step_b"])
+    with pytest.raises(PlanExecutionError):
+        if mode == "run":
+            inapplicable.run()
+        else:
+            await inapplicable.arun()
+    assert failed == ["failed"]
+    assert inapplicable.is_interrupted is False
+    assert inapplicable.is_complete is False
+
+
+def test_drive_sync_core_catching_and_returning():
+    """Pump contract: a core that catches a performer exception and
+    returns hands its return value back through the pump."""
+
+    def catching_gen():
+        try:
+            yield "request"
+        except ValueError:
+            return "caught"
+        yield "unreachable"
+
+    def perform(request):
+        raise ValueError("boom")
+
+    assert _drive_sync(catching_gen(), perform) == "caught"
+
+
+async def test_drive_async_core_catching_and_returning():
+    def catching_gen():
+        try:
+            yield "request"
+        except ValueError:
+            return "caught"
+        yield "unreachable"
+
+    async def perform(request):
+        raise ValueError("boom")
+
+    assert await _drive_async(catching_gen(), perform) == "caught"

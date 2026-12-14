@@ -594,12 +594,13 @@ class Planner:
         max_depth: int | None,
         heuristic_fn: HeuristicFn | None,
         time_budget: float | None,
-    ) -> tuple[WorldState, Goal, HeuristicFn | None, float | None, float]:
+    ) -> tuple[WorldState, Goal, HeuristicFn | None, float]:
         """Shared planning preamble: validate budget, header, stats, convert.
 
-        Returns ``(world_state, goal, h_fn, deadline, start_time)`` with
-        inputs converted to ``WorldState``/``Goal``. The already-satisfied
-        shortcut stays with each caller, which owns ``start_time``.
+        Returns ``(world_state, goal, h_fn, start_time)`` with inputs
+        converted to ``WorldState``/``Goal``. The already-satisfied
+        shortcut and the ``deadline`` computation stay with each caller,
+        in the original order (deadline after the shortcut).
         """
         _validate_time_budget(time_budget)
 
@@ -610,8 +611,7 @@ class Planner:
         h_fn = heuristic_fn or self.heuristic_fn
 
         world_state, goal = self._validate_and_convert(world_state, goal, max_depth)
-        deadline = time.monotonic() + time_budget if time_budget is not None else None
-        return world_state, goal, h_fn, deadline, start_time
+        return world_state, goal, h_fn, start_time
 
     def generate_plan(
         self,
@@ -646,13 +646,15 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        world_state, goal, h_fn, deadline, start_time = self._prepare_plan(
+        world_state, goal, h_fn, start_time = self._prepare_plan(
             world_state, goal, max_depth, heuristic_fn, time_budget
         )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
+
+        deadline = time.monotonic() + time_budget if time_budget is not None else None
 
         plan, schedule = self._find_plan(world_state, goal, max_depth, h_fn, deadline)
         return self._finalize_plan_generation(plan, schedule, start_time)
@@ -690,13 +692,15 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        world_state, goal, h_fn, deadline, start_time = self._prepare_plan(
+        world_state, goal, h_fn, start_time = self._prepare_plan(
             world_state, goal, max_depth, heuristic_fn, time_budget
         )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
+
+        deadline = time.monotonic() + time_budget if time_budget is not None else None
 
         # Find plan from current state
         plan, schedule = self._find_plan(world_state, goal, max_depth, h_fn, deadline)
@@ -727,13 +731,15 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        world_state, goal, h_fn, deadline, start_time = self._prepare_plan(
+        world_state, goal, h_fn, start_time = self._prepare_plan(
             world_state, goal, max_depth, heuristic_fn, time_budget
         )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
+
+        deadline = time.monotonic() + time_budget if time_budget is not None else None
 
         plan, schedule = await self._async_find_plan(
             world_state, goal, max_depth, h_fn, deadline
@@ -827,13 +833,15 @@ class Planner:
                 propagates -- planning fails loudly instead of returning
                 an empty result.
         """
-        world_state, goal, h_fn, deadline, start_time = self._prepare_plan(
+        world_state, goal, h_fn, start_time = self._prepare_plan(
             world_state, goal, max_depth, heuristic_fn, time_budget
         )
 
         if goal.is_satisfied(world_state):
             self.stats.execution_time = time.time() - start_time
             return PlanResult(plan=[], message="✅ Goal is already satisfied!")
+
+        deadline = time.monotonic() + time_budget if time_budget is not None else None
 
         # Find plan from current state
         plan, schedule = await self._async_find_plan(
