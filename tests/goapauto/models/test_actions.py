@@ -138,36 +138,6 @@ class TestActionModel:
         # Missing attribute treated as 0, so Increment creates it
         assert new_state.health_level == 10
 
-    @pytest.mark.asyncio
-    async def test_async_apply(self):
-        """Test async action application."""
-        action = Action(
-            name="async_chop", preconditions={}, effects={"wood": Increment(amount=1)}
-        )
-        state = WorldState(wood=0)
-        new_state = await action.async_apply(state)
-        assert new_state.wood == 1
-
-    @pytest.mark.asyncio
-    async def test_async_apply_coroutine_effect(self):
-        """Test async apply with a coroutine function effect."""
-
-        async def async_effect(current):
-            return current + 100
-
-        action = Action(name="boost", preconditions={}, effects={"power": async_effect})
-        state = WorldState(power=1)
-        new_state = await action.async_apply(state)
-        assert new_state.power == 101
-
-    @pytest.mark.asyncio
-    async def test_async_apply_plain_value(self):
-        """Test async apply with a plain (non-callable) effect value."""
-        action = Action(name="flag", preconditions={}, effects={"done": True})
-        state = WorldState()
-        new_state = await action.async_apply(state)
-        assert new_state.done is True
-
     def test_action_str_and_repr(self):
         """Test Action string representations."""
         action = Action(name="test", preconditions={"a": 1}, effects={"b": 2}, cost=3.0)
@@ -278,24 +248,6 @@ class TestActionModel:
         action2 = Action(name="bad", preconditions={}, effects={"x": broken_effect})
         with pytest.raises(RuntimeError, match="effect boom"):
             action2.apply(WorldState(x=1))
-
-    @pytest.mark.asyncio
-    async def test_async_apply_not_applicable_raises(self):
-        """Test async apply raises when not applicable."""
-        action = Action(name="needs_key", preconditions={"has_key": True}, effects={})
-        with pytest.raises(ValueError, match="not applicable"):
-            await action.async_apply(WorldState(has_key=False))
-
-    @pytest.mark.asyncio
-    async def test_async_apply_error_propagation(self):
-        """Test async apply error propagation."""
-
-        async def broken_effect(v):
-            raise RuntimeError("async boom")
-
-        action = Action(name="bad", preconditions={}, effects={"x": broken_effect})
-        with pytest.raises(RuntimeError, match="async boom"):
-            await action.async_apply(WorldState(x=1))
 
 
 class TestActionsCollection:
@@ -530,22 +482,3 @@ class TestUnsetEffects:
         result = action.apply(WorldState(old=1))
         assert "old" not in result
         assert result.new == "yes"
-
-    async def test_async_unset_effect_removes_key(self):
-        """Unset() through Action.async_apply deletes the key."""
-        action = Action(
-            name="drop",
-            preconditions={"holding": True},
-            effects={"holding": Unset()},
-            cost=1,
-        )
-        result = await action.async_apply(WorldState(holding=True))
-        assert "holding" not in result
-
-    async def test_async_unset_missing_key_is_noop(self):
-        """Async Unset of a missing key does not raise."""
-        action = Action(
-            name="drop", preconditions={}, effects={"gone": Unset()}, cost=1
-        )
-        result = await action.async_apply(WorldState(other=1))
-        assert "gone" not in result

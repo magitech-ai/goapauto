@@ -8,7 +8,7 @@ tests cross only the public seam.
 
 import pytest
 
-from goapauto import Action, Goal, Planner, WorldState
+from goapauto import Action, Goal, PlanExecutionError, Planner, WorldState
 from goapauto.models.actions import Increment, Unset
 from goapauto.models.execution import PlanInterruptedError
 
@@ -293,3 +293,110 @@ async def test_interrupt_after_first_action_both_modes(mode: str):
     assert error.next_action == "step_b"
     assert error.state.a_done is True
     assert error.state_diff["a_done"] == (False, True)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_generate_already_satisfied_both_modes(mode: str):
+    planner = Planner(actions_list=[], verbose=False)
+    state = WorldState(done=True)
+    goal = Goal(target_state={"done": True})
+    if mode == "sync":
+        result = planner.generate_plan(state, goal)
+    else:
+        result = await planner.async_generate_plan(state, goal)
+    assert result.plan == []
+    assert "already satisfied" in result.message
+
+
+async def test_async_handler_via_async_execute_plan():
+    planner = Planner(
+        actions_list=[("step", {"start": True}, {"end": True}, 1.0)],
+        verbose=False,
+    )
+
+    async def async_handler(state, action):
+        new_state = state.copy(deep=True)
+        new_state.end = True
+        return new_state
+
+    planner.register_execution_handler("step", async_handler)
+    final = await planner.async_execute_plan(WorldState(start=True), ["step"])
+    assert final.end is True
+    with pytest.raises(PlanExecutionError):
+        await planner.async_execute_plan(WorldState(start=False), ["step"])
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_budget_exhaustion_both_modes(mode: str):
+    planner = Planner(
+        actions_list=[("inc", {}, {"x": Increment(amount=1)}, 1.0)],
+        verbose=False,
+    )
+    if mode == "sync":
+        result = planner.generate_plan(WorldState(x=0), {"x": 200}, time_budget=1e-6)
+    else:
+        result = await planner.async_generate_plan(
+            WorldState(x=0), {"x": 200}, time_budget=1e-6
+        )
+    assert result.plan is None
+    assert "budget" in result.message.lower()
+    assert planner.stats.budget_exhausted is True
+    assert planner.stats.budget_limit == 1e-6
+
+
+async def test_apply_error_paths_both_modes():
+    needs_key = Action(
+        name="needs_key", preconditions={"has_key": True}, effects={}, cost=1.0
+    )
+    with pytest.raises(ValueError, match="not applicable"):
+        needs_key.apply(WorldState(has_key=False))
+    with pytest.raises(ValueError, match="not applicable"):
+        await needs_key.async_apply(WorldState(has_key=False))
+
+    def broken_sync(value):
+        raise RuntimeError("sync boom")
+
+    async def broken_async(value):
+        raise RuntimeError("async boom")
+
+    with pytest.raises(RuntimeError, match="sync boom"):
+        Action(
+            name="bad_sync", preconditions={}, effects={"x": broken_sync}, cost=1.0
+        ).apply(WorldState(x=1))
+    with pytest.raises(RuntimeError, match="async boom"):
+        await Action(
+            name="bad_async", preconditions={}, effects={"x": broken_async}, cost=1.0
+        ).async_apply(WorldState(x=1))
+
+    ghost = Action(name="ghost", preconditions={}, effects={"ghost": Unset()}, cost=1.0)
+    for result in (
+        ghost.apply(WorldState(other=1)),
+        await ghost.async_apply(WorldState(other=1)),
+    ):
+        assert result.other == 1
+        assert not hasattr(result, "ghost")
+
+
+@pytest.mark.parametrize("mode", ["run", "arun"])
+async def test_plan_execution_error_handler_skips_failure_hooks(mode: str):
+    planner = Planner(actions_list=[("boom", {}, {"done": True}, 1.0)], verbose=False)
+    events = _record_hooks(planner)
+
+    def handler(state, action):
+        raise PlanExecutionError("handler-level failure")
+
+    async def handler_async(state, action):
+        raise PlanExecutionError("handler-level failure")
+
+    planner.register_execution_handler(
+        "boom", handler if mode == "run" else handler_async
+    )
+    execution = planner.begin_execution(WorldState(done=False), ["boom"])
+    with pytest.raises(PlanExecutionError):
+        if mode == "run":
+            execution.run()
+        else:
+            await execution.arun()
+    assert "on_action_failed" not in events
+    assert "on_execution_failed" not in events
+    assert execution.is_complete is False

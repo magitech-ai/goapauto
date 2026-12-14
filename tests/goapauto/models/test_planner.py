@@ -69,17 +69,6 @@ class TestPlanner:
         assert result.plan == []
         assert "already satisfied" in result.message
 
-    @pytest.mark.asyncio
-    async def test_async_plan_generation(self):
-        """Test async planning capability."""
-        actions_list = [("step", {"start": True}, {"end": True}, 1.0)]
-        planner = Planner(actions_list=actions_list)
-        state = WorldState(start=True)
-        goal = Goal(target_state={"end": True})
-
-        result = await planner.async_generate_plan(state, goal)
-        assert result.plan == ["step"]
-
     def test_hooks(self, mocker):
         """Test that planner hooks are triggered."""
         mock_callback = mocker.Mock()
@@ -113,23 +102,6 @@ class TestPlanner:
         assert deep.plan is not None
         assert len(deep.plan) == 5
 
-    @pytest.mark.asyncio
-    async def test_async_max_depth_limits_search(self):
-        """Test that max_depth limits depth in async planning."""
-        planner = Planner(
-            actions_list=[("inc", {}, {"val": Increment(amount=1)}, 1.0)],
-            max_iterations=1000,
-        )
-        state = WorldState(val=0)
-        goal = Goal(target_state={"val": 5})
-
-        shallow = await planner.async_generate_plan(state, goal, max_depth=2)
-        assert shallow.plan is None
-
-        deep = await planner.async_generate_plan(state, goal, max_depth=5)
-        assert deep.plan is not None
-        assert len(deep.plan) == 5
-
     def test_total_cost_calculated(self):
         """Test that PlanStats.total_cost sums action costs."""
         planner = Planner(
@@ -155,22 +127,6 @@ class TestPlanner:
         goal = Goal(target_state={"val": 3})
 
         result = planner.generate_plan(state, goal, max_depth=2)
-        assert result.plan is None
-
-        graph = planner.get_search_graph()
-        assert graph["metadata"]["max_depth_reached"] == 2
-
-    @pytest.mark.asyncio
-    async def test_async_search_graph_max_depth_reached(self):
-        """Test that async search graph metadata reports the deepest node."""
-        planner = Planner(
-            actions_list=[("inc", {}, {"val": Increment(amount=1)}, 1.0)],
-            max_iterations=1000,
-        )
-        state = WorldState(val=0)
-        goal = Goal(target_state={"val": 3})
-
-        result = await planner.async_generate_plan(state, goal, max_depth=2)
         assert result.plan is None
 
         graph = planner.get_search_graph()
@@ -453,73 +409,12 @@ class TestPlanner:
         assert result.plan == ["good", "step", "finish"]
         assert planner.stats.nodes_visited >= 4
 
-    @pytest.mark.asyncio
-    async def test_async_search_skips_stale_g_score_node(self):
-        """Test the g-score dominance check in the async search loop."""
-
-        def zero_heuristic(s, g):
-            return 0.0
-
-        planner = Planner(
-            actions_list=[
-                ("bad", {}, {"x": 1}, 10.0),
-                ("good", {}, {"x": 1}, 1.0),
-                ("step", {"x": 1}, {"y": 1}, 9.0),
-                ("finish", {"y": 1}, {"z": 1}, 100.0),
-            ],
-            max_iterations=100,
-            heuristic_fn=zero_heuristic,
-        )
-        state = WorldState(x=0, y=0, z=0)
-        goal = Goal(target_state={"z": 1})
-
-        result = await planner.async_generate_plan(state, goal)
-        assert result.plan == ["good", "step", "finish"]
-
     def test_verbose_off_logs_via_logger(self, mocker):
         """Test _log uses logger when verbose is off."""
         mock_logger = mocker.Mock()
         planner = Planner(actions_list=[], verbose=False, logger=mock_logger)
         planner._log(10, "message")
         mock_logger.log.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_async_generate_plan_already_satisfied(self):
-        """Test async path when goal already satisfied."""
-        planner = Planner(actions_list=[])
-        result = await planner.async_generate_plan(
-            WorldState(done=True), Goal(target_state={"done": True})
-        )
-        assert result.plan == []
-        assert "already satisfied" in result.message
-
-    @pytest.mark.asyncio
-    async def test_async_generate_plan_error(self):
-        """Test async planning error path raises."""
-        planner = Planner(actions_list=[])
-        with pytest.raises(TypeError, match="world_state must be a dict"):
-            await planner.async_generate_plan("bad", {"a": 1})
-
-    @pytest.mark.asyncio
-    async def test_async_plan_with_durations(self):
-        """Test async planning with timed actions produces a schedule."""
-        planner = Planner(
-            actions_list=[
-                ("step1", {"start": True}, {"mid": True}, 2.0),
-                ("step2", {"mid": True}, {"end": True}, 3.0),
-            ]
-        )
-        for provider in planner.providers:
-            for action in provider.actions.get_actions():
-                action.duration = 1.5
-
-        state = WorldState(start=True, mid=False, end=False)
-        goal = Goal(target_state={"end": True})
-
-        result = await planner.async_generate_plan(state, goal)
-        assert result.plan == ["step1", "step2"]
-        assert result.schedule is not None
-        assert result.schedule.makespan == 3.0
 
     def test_planresult_fields(self):
         """Test PlanResult default and explicit fields."""
@@ -640,28 +535,6 @@ class TestPlanExecution:
         with pytest.raises(KeyError, match="not found"):
             planner.execute_plan(WorldState(), ["missing_action"])
 
-    @pytest.mark.asyncio
-    async def test_async_execute_plan_success_and_failure(self):
-        """Test async_execute_plan with async custom handlers and failure paths."""
-        from goapauto.models.goap_planner import PlanExecutionError
-
-        planner = Planner(actions_list=[("step", {"start": True}, {"end": True}, 1.0)])
-
-        async def async_handler(state, action):
-            new_s = state.copy(deep=True)
-            new_s.end = True
-            return new_s
-
-        planner.register_execution_handler("step", async_handler)
-
-        initial = WorldState(start=True, end=False)
-        final_state = await planner.async_execute_plan(initial, ["step"])
-        assert final_state.end is True
-
-        # Test failure in async mode
-        with pytest.raises(PlanExecutionError):
-            await planner.async_execute_plan(WorldState(start=False), ["step"])
-
     def test_execute_plan_handler_raises_exception_triggers_hooks(self, mocker):
         """Test execute_plan triggers failure hooks when handler raises unexpected exception."""
         planner = Planner(actions_list=[("step", {}, {}, 1.0)])
@@ -678,76 +551,6 @@ class TestPlanExecution:
             planner.execute_plan(WorldState(), ["step"])
 
         assert hook_failed.call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_async_execute_plan_error_coverage(self, mocker):
-        """Test async_execute_plan error paths for complete test coverage."""
-
-        planner = Planner(actions_list=[("step1", {}, {}, 1.0)])
-
-        # 1. Non-WorldState initial_state
-        with pytest.raises(TypeError, match="must be a WorldState"):
-            await planner.async_execute_plan("not-a-state", ["step1"])  # type: ignore
-
-        # 2. PlanResult with plan=None
-        res_none = PlanResult(plan=None, message="None plan")
-        with pytest.raises(ValueError, match="contains no valid plan"):
-            await planner.async_execute_plan(WorldState(), res_none)
-
-        # 3. Invalid plan type
-        with pytest.raises(TypeError, match="must be a list"):
-            await planner.async_execute_plan(WorldState(), "invalid-type")  # type: ignore
-
-        # 4. Invalid step item type
-        with pytest.raises(TypeError, match="must be an Action or action name"):
-            await planner.async_execute_plan(WorldState(), [999])  # type: ignore
-
-        # 5. Missing action key
-        with pytest.raises(KeyError, match="not found"):
-            await planner.async_execute_plan(WorldState(), ["unknown_step"])
-
-        # 6. Action object step & sync handler in async mode
-        def sync_handler(state, action):
-            new_s = state.copy(deep=True)
-            new_s.handled = True
-            return new_s
-
-        planner.register_execution_handler("act_obj", sync_handler)
-        act = Action("act_obj", {}, {})
-        result_state = await planner.async_execute_plan(WorldState(), [act])
-        assert result_state.handled is True
-
-        # 7. Handler raising non-PlanExecutionError exception in async mode
-        def failing_handler(state, action):
-            raise RuntimeError("Async handler exception")
-
-        planner.register_execution_handler("fail_act", failing_handler)
-        hook_failed = mocker.Mock()
-        planner.register_hook("on_action_failed", hook_failed)
-
-        with pytest.raises(RuntimeError, match="Async handler exception"):
-            await planner.async_execute_plan(WorldState(), [Action("fail_act", {}, {})])
-
-        assert hook_failed.call_count == 1
-
-        # 8. Valid PlanResult in async_execute_plan
-        res_valid = PlanResult(plan=["step1"], message="Valid")
-        valid_state = await planner.async_execute_plan(WorldState(), res_valid)
-        assert valid_state is not None
-
-        # 9. Default async_apply without registered handler
-        unhandled_act = Action("unhandled", {}, {"done": True})
-        unhandled_planner = Planner()
-        final_unhandled = await unhandled_planner.async_execute_plan(
-            WorldState(), [unhandled_act]
-        )
-        assert final_unhandled.done is True
-
-        # 10. Plain tuple step in async_execute_plan
-        tuple_state = await unhandled_planner.async_execute_plan(
-            WorldState(), (unhandled_act,)
-        )
-        assert tuple_state.done is True
 
 
 class TestPlannerBugfixes:
@@ -792,14 +595,6 @@ class TestPlannerBugfixes:
         """Heap f-scores use the planner's weighted g, not Node's fallback sum."""
         planner = self._weighted_planner()
         result = planner.generate_plan(WorldState(), {"done": True})
-        assert result.plan == ["finish"]
-        for node in planner.get_search_graph()["nodes"].values():
-            assert node["f"] == pytest.approx(node["g"] + node["h"])
-
-    async def test_async_f_score_matches_weighted_g_plus_h(self):
-        """Same f-score invariant for the async search loop."""
-        planner = self._weighted_planner()
-        result = await planner.async_generate_plan(WorldState(), {"done": True})
         assert result.plan == ["finish"]
         for node in planner.get_search_graph()["nodes"].values():
             assert node["f"] == pytest.approx(node["g"] + node["h"])
@@ -960,14 +755,6 @@ class TestTimeBudget:
             )
         assert "GOAL-ORIENTED ACTION PLANNING" not in capsys.readouterr().out
 
-    async def test_async_validation_runs_before_header(self, capsys):
-        planner = Planner(actions_list=[("a", {}, {"x": 1}, 1.0)], verbose=True)
-        with pytest.raises(ValueError):
-            await planner.async_generate_plan(
-                WorldState(), {"x": 1}, time_budget=float("nan")
-            )
-        assert "GOAL-ORIENTED ACTION PLANNING" not in capsys.readouterr().out
-
     def test_exhaustion_reports_explicit_miss(self):
         """Tiny budget on a deep chain: plan None, flag set, limit recorded."""
         planner = self._deep_chain_planner()
@@ -1087,16 +874,6 @@ class TestTimeBudget:
         planner = self._deep_chain_planner()
         result = planner.continue_plan(
             WorldState(x=0), {"x": 200}, executed_actions=[], time_budget=1e-6
-        )
-        assert result.plan is None
-        assert "budget" in result.message.lower()
-        assert planner.stats.budget_exhausted is True
-        assert planner.stats.budget_limit == 1e-6
-
-    async def test_async_generate_plan_honors_budget(self):
-        planner = self._deep_chain_planner()
-        result = await planner.async_generate_plan(
-            WorldState(x=0), {"x": 200}, time_budget=1e-6
         )
         assert result.plan is None
         assert "budget" in result.message.lower()

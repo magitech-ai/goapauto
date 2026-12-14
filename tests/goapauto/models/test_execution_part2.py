@@ -110,24 +110,6 @@ class TestSyncNonPreemption:
 
 
 class TestAsyncExecution:
-    async def test_arun_completes_with_async_handlers(self, planner: Planner):
-        async def handler(state, action):
-            await asyncio.sleep(0)
-            return action.apply(state)
-
-        planner.register_execution_handler("step1", handler)
-        planner.register_execution_handler("step2", handler)
-        execution = make_execution(planner)
-        final = await execution.arun()
-        assert final.get_state() == {"s": 3}
-        assert execution.is_complete is True
-        assert execution.executed_actions == ("step1", "step2", "step3")
-
-    async def test_arun_uses_async_apply_without_handlers(self, planner: Planner):
-        execution = make_execution(planner, plan=["step1"])
-        final = await execution.arun()
-        assert final.get_state() == {"s": 1}
-
     def test_run_rejects_async_handler(self, planner: Planner):
         async def handler(state, action):
             return state
@@ -162,21 +144,6 @@ class TestAsyncExecution:
         await interrupter_task
         assert exc_info.value.executed_actions == ["step1"]
         assert exc_info.value.source == "watchdog"
-
-    async def test_arun_interrupt_between_steps(self, planner: Planner):
-        execution = make_execution(planner)
-
-        def on_complete(*, action, state) -> None:
-            if action.name == "step2":
-                execution.interrupt("stop", source="budget")
-
-        planner.register_hook("on_action_complete", on_complete)
-        with pytest.raises(PlanInterruptedError) as exc_info:
-            await execution.arun()
-        err = exc_info.value
-        assert err.executed_actions == ["step1", "step2"]
-        assert err.source == "budget"
-        assert err.state_diff == {"s": (0, 2)}
 
     async def test_arun_cancel_marks_interrupted(self, planner: Planner):
         fired = []
@@ -348,22 +315,6 @@ class TestAsyncExecution:
         assert execution.is_running is False
         assert execution.is_complete is False
 
-    async def test_arun_unknown_action_name_raises_key_error(self, planner: Planner):
-        execution = planner.begin_execution(WorldState(s=0), ["nope"])
-        with pytest.raises(KeyError):
-            await execution.arun()
-        assert execution.is_interrupted is False
-        assert execution.is_complete is False
-
-    async def test_arun_inapplicable_action_fails(self, planner: Planner):
-        failed = []
-        planner.register_hook("on_execution_failed", lambda **kw: failed.append(kw))
-        execution = planner.begin_execution(WorldState(s=99), ["step1"])
-        with pytest.raises(PlanExecutionError):
-            await execution.arun()
-        assert len(failed) == 1
-        assert execution.is_interrupted is False
-
     async def test_arun_supports_sync_handlers(self, planner: Planner):
         planner.register_execution_handler("step1", lambda s, a: a.apply(s))
         execution = make_execution(planner, plan=["step1"])
@@ -389,44 +340,6 @@ class TestAsyncExecution:
         assert len(execution_failed) == 1
         assert execution.is_complete is False
         assert execution.is_interrupted is False
-
-    async def test_arun_handler_plan_execution_error_skips_failure_hooks(
-        self, planner: Planner
-    ):
-        failed = []
-        planner.register_hook("on_execution_failed", lambda **kw: failed.append(kw))
-
-        async def plan_failure(state, action):
-            raise PlanExecutionError("handler-level failure")
-
-        planner.register_execution_handler("step1", plan_failure)
-        execution = make_execution(planner, plan=["step1"])
-        with pytest.raises(PlanExecutionError):
-            await execution.arun()
-        # Parity with async_execute_plan: a handler raising PlanExecutionError
-        # does not re-fire the failure hooks.
-        assert failed == []
-        assert execution.is_complete is False
-
-    async def test_arun_interrupt_from_last_action_post_loop(self, planner: Planner):
-        completed = []
-        planner.register_hook(
-            "on_execution_complete", lambda **kw: completed.append(kw)
-        )
-        execution = make_execution(planner)
-
-        def on_complete(*, action, state) -> None:
-            if action.name == "step3":
-                execution.interrupt("done early", source="sensor")
-
-        planner.register_hook("on_action_complete", on_complete)
-        with pytest.raises(PlanInterruptedError) as exc_info:
-            await execution.arun()
-        err = exc_info.value
-        assert err.remaining_actions == []
-        assert err.next_action is None
-        assert completed == []
-        assert execution.is_interrupted is True
 
 
 class TestHookContract:
@@ -668,10 +581,6 @@ class TestBackwardCompatibility:
     def test_execute_plan_never_raises_interrupted(self, planner: Planner):
         final = planner.execute_plan(WorldState(s=0), ["step1", "step2", "step3"])
         assert final.get_state() == {"s": 3}
-
-    async def test_async_execute_plan_unchanged(self, planner: Planner):
-        final = await planner.async_execute_plan(WorldState(s=0), ["step1"])
-        assert final.get_state() == {"s": 1}
 
     def test_execute_plan_failure_type_unchanged(self, planner: Planner):
         with pytest.raises(PlanExecutionError):
