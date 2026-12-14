@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from goapauto.models.goal import Goal
 from goapauto.models.goal_arbitrator import GoalArbitrator, GoalSelectionStrategy
 from goapauto.models.goap_planner import Planner
+from goapauto.models.hooks import HooksModule
 from goapauto.models.replan import ReplanPolicy
 from goapauto.models.sensors import SensorManager
 from goapauto.models.worldstate import WorldState
@@ -327,6 +328,7 @@ class AgentInspector:
         self._orphaned_strategy_records = 0
         self._attached = False
         self._planner: Planner | None = None
+        self._hooks_module: HooksModule | None = None
         self._arbitrator: GoalArbitrator | None = None
         self._sensor_manager: SensorManager | None = None
         self._replan_policy: ReplanPolicy | None = None
@@ -349,7 +351,7 @@ class AgentInspector:
         arbitrator: GoalArbitrator | None = None,
         sensor_manager: SensorManager | None = None,
         replan_policy: ReplanPolicy | None = None,
-        hooks_module: Any | None = None,
+        hooks_module: HooksModule | None = None,
         max_events: int | None = 4096,
         max_report_events: int = 200,
         keep_ticks: int = 2,
@@ -367,7 +369,9 @@ class AgentInspector:
         self._keep_ticks = keep_ticks
 
         # Determine which hooks module to use
-        hooks_module = hooks_module if hooks_module is not None else planner._hooks
+        hooks_module = (
+            hooks_module if hooks_module is not None else planner.hooks_module
+        )
         self._hooks_module = hooks_module
         self._planner = planner
         self._arbitrator = arbitrator
@@ -401,8 +405,6 @@ class AgentInspector:
                 replan_policy.register_hook(event, callback)
                 self._policy_subscriptions.append((event, callback))
         self._attached = True
-        # Enable graph building now that observers are attached
-        hooks_module.attach_observer()
 
     def detach(self) -> None:
         """Remove hook callbacks and stop recording; the buffer is retained."""

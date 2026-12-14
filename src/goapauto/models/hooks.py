@@ -7,11 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    pass
-
+from typing import Any
 
 # =============================================================================
 # Event payload TypedDicts
@@ -234,9 +230,6 @@ class HooksModule:
             "on_execution_interrupted": [],
         }
         self._search_graph: SearchGraph | None = None
-        self._graph_enabled: bool = False
-        self._graph_observers: int = 0
-        self._seq: int = 0
 
     # ---------------------------------------------------------------------
     # Public API
@@ -261,17 +254,6 @@ class HooksModule:
             return False
         self.hooks[event].append(callback)
 
-        # Track graph observers for lazy graph building
-        if event in (
-            "on_node_expanded",
-            "on_plan_found",
-            "on_search_failed",
-            "on_budget_exhausted",
-        ):
-            self._graph_observers += 1
-            if self._graph_observers == 1:
-                self._graph_enabled = True
-
         return True
 
     def unregister_hook(self, event: str, callback: Callable[..., Any]) -> bool:
@@ -281,19 +263,9 @@ class HooksModule:
         """
         if event not in self.hooks:
             return False
+        original_len = len(self.hooks[event])
         self.hooks[event] = [cb for cb in self.hooks[event] if cb is not callback]
-
-        if event in (
-            "on_node_expanded",
-            "on_plan_found",
-            "on_search_failed",
-            "on_budget_exhausted",
-        ):
-            self._graph_observers -= 1
-            if self._graph_observers == 0:
-                self._graph_enabled = False
-
-        return True
+        return len(self.hooks[event]) < original_len
 
     def trigger_hook(self, event: str, *args: Any, **kwargs: Any) -> None:
         """Trigger all callbacks for an event.
@@ -323,18 +295,6 @@ class HooksModule:
 
     def items(self) -> list[tuple[str, list[Callable[..., Any]]]]:
         return list(self.hooks.items())
-
-    def attach_observer(self) -> None:
-        """Called by Inspector.attach() to enable graph building."""
-        self._graph_observers += 1
-        if self._graph_observers == 1:
-            self._graph_enabled = True
-
-    def detach_observer(self) -> None:
-        """Called by Inspector.detach() to disable graph building."""
-        self._graph_observers = max(0, self._graph_observers - 1)
-        if self._graph_observers == 0:
-            self._graph_enabled = False
 
     def get_search_graph(self) -> dict[str, Any]:
         """Get the search graph from the last search.

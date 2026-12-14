@@ -2007,13 +2007,6 @@ class TestCoverageEdges:
         assert "on_plan_found" in hm
         assert "nonexistent" not in hm
 
-    def test_hooks_attach_detach_observer(self):
-        hm = HooksModule()
-        hm.attach_observer()
-        assert hm._graph_enabled is True
-        hm.detach_observer()
-        assert hm._graph_enabled is False
-
     def test_hooks_get_search_graph_none(self):
         hm = HooksModule()
         result = hm.get_search_graph()
@@ -2038,26 +2031,18 @@ class TestCoverageEdges:
         hm["on_plan_found"] = [lambda: None]
         assert "on_plan_found" in hm
 
-    def test_hooks_unregister_graph_observers_zero(self):
+    def test_hooks_unregister_callback_not_found(self):
+        hm = HooksModule()
+        result = hm.unregister_hook("on_plan_found", lambda: None)
+        assert result is False
+
+    def test_hooks_unregister_callback_found(self):
         hm = HooksModule()
 
         def cb():
             return None
 
-        for event in (
-            "on_node_expanded",
-            "on_plan_found",
-            "on_search_failed",
-            "on_budget_exhausted",
-        ):
-            hm.register_hook(event, cb)
-        assert hm._graph_enabled is True
-        for event in (
-            "on_node_expanded",
-            "on_plan_found",
-            "on_search_failed",
-            "on_budget_exhausted",
-        ):
-            hm.unregister_hook(event, cb)
-        assert hm._graph_observers == 0
-        assert hm._graph_enabled is False
+        hm.register_hook("on_plan_found", cb)
+        result = hm.unregister_hook("on_plan_found", cb)
+        assert result is True
+        assert hm.unregister_hook("on_plan_found", cb) is False

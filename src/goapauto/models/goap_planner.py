@@ -322,6 +322,11 @@ class Planner:
         """Access to the underlying hooks dict for backward compatibility."""
         return self._hooks.hooks
 
+    @property
+    def hooks_module(self) -> HooksModule:
+        """Access to the underlying hooks module."""
+        return self._hooks
+
     def _get_action_by_name(
         self, action_name: str, state: WorldState, goal: Goal | None = None
     ) -> Action | None:
