@@ -219,20 +219,39 @@ class ReplanPolicy:
         self._unthrottled_streak = 0
         self._circuit_open = False
 
-    def register_hook(self, event: str, callback: Callable[..., Any]) -> None:
+    def register_hook(
+        self, event: str, callback: Callable[..., Any], required: bool = True
+    ) -> bool:
         """Register a callback for a policy event.
 
         Args:
             event: One of 'on_replan', 'on_replan_skipped'
-            callback: The function to call when the event occurs
+            callback: Callback function
 
-        Raises:
-            ValueError: If the event name is unknown.
+        required: If True (default), raise on unknown event.
+
+        Returns:
+            True if registered, False if ignored.
         """
-        if event in self.hooks:
-            self.hooks[event].append(callback)
-        else:
-            raise ValueError(f"Unknown event hook: {event}")
+        if event not in self.hooks:
+            if required:
+                raise ValueError(f"Unknown event hook: {event}")
+            return False
+        self.hooks[event].append(callback)
+        return True
+
+    def unregister_hook(self, event: str, callback: Callable[..., Any]) -> bool:
+        """Unregister a callback for a policy event.
+
+        Returns True if callback was found and removed.
+        """
+        if event not in self.hooks:
+            return False
+        try:
+            self.hooks[event].remove(callback)
+        except ValueError:
+            return False
+        return True
 
     def _trigger_hook(self, event: str, **kwargs: Any) -> None:
         for callback in self.hooks[event]:

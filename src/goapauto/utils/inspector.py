@@ -349,6 +349,7 @@ class AgentInspector:
         arbitrator: GoalArbitrator | None = None,
         sensor_manager: SensorManager | None = None,
         replan_policy: ReplanPolicy | None = None,
+        hooks_module: Any | None = None,
         max_events: int | None = 4096,
         max_report_events: int = 200,
         keep_ticks: int = 2,
@@ -364,6 +365,10 @@ class AgentInspector:
         self._max_events = max_events
         self._max_report_events = max_report_events
         self._keep_ticks = keep_ticks
+
+        # Determine which hooks module to use
+        hooks_module = hooks_module if hooks_module is not None else planner._hooks
+        self._hooks_module = hooks_module
         self._planner = planner
         self._arbitrator = arbitrator
         self._sensor_manager = sensor_manager
@@ -381,13 +386,13 @@ class AgentInspector:
         }
         for event in self._ALWAYS_HOOKS:
             callback = recorders[event]
-            planner.register_hook(event, callback)
-            self._hook_subscriptions.append((planner.hooks, event, callback))
+            hooks_module.register_hook(event, callback)
+            self._hook_subscriptions.append((hooks_module.hooks, event, callback))
         for event in self._CONDITIONAL_HOOKS:
-            if event in planner.hooks:
-                callback = recorders[event]
-                planner.hooks[event].append(callback)
-                self._hook_subscriptions.append((planner.hooks, event, callback))
+            # Conditional hooks: use required=False so they're silently ignored if not present
+            callback = recorders[event]
+            hooks_module.register_hook(event, callback, required=False)
+            self._hook_subscriptions.append((hooks_module.hooks, event, callback))
         if replan_policy is not None:
             for event, callback in (
                 ("on_replan", self._on_replan),
@@ -396,23 +401,27 @@ class AgentInspector:
                 replan_policy.register_hook(event, callback)
                 self._policy_subscriptions.append((event, callback))
         self._attached = True
+        # Enable graph building now that observers are attached
+        hooks_module.attach_observer()
 
     def detach(self) -> None:
         """Remove hook callbacks and stop recording; the buffer is retained."""
         if not self._attached:
             return
-        for hooks_dict, event, callback in self._hook_subscriptions:
-            hooks_dict[event] = [cb for cb in hooks_dict[event] if cb is not callback]
-        self._hook_subscriptions = []
+        hooks_module = getattr(self, "_hooks_module", None)
+        if hooks_module is not None:
+            for _, event, callback in self._hook_subscriptions:
+                hooks_module.unregister_hook(event, callback)
+            self._hook_subscriptions = []
         if self._replan_policy is not None:
             for event, callback in self._policy_subscriptions:
-                hooks = self._replan_policy.hooks
-                hooks[event] = [cb for cb in hooks[event] if cb is not callback]
+                self._replan_policy.unregister_hook(event, callback)
         self._policy_subscriptions = []
         self._attached = False
         self._pending_action_failed = None
         self._pending_strategy.clear()
         self._planner = None
+        self._hooks_module = None
         self._arbitrator = None
         self._sensor_manager = None
         self._replan_policy = None

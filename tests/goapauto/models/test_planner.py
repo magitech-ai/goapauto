@@ -84,6 +84,41 @@ class TestPlanner:
         # Verify hook was called
         assert mock_callback.call_count >= 1
 
+    def test_trigger_hook_manual(self, mocker):
+        """Test that planner.trigger_hook() forwards to hooks module."""
+        mock_callback = mocker.Mock()
+        actions_list = [("step", {"a": 1}, {"b": 1}, 1.0)]
+        planner = Planner(actions_list=actions_list)
+        planner.register_hook("on_node_expanded", mock_callback)
+
+        planner.trigger_hook("on_node_expanded", node_id=1)
+
+        mock_callback.assert_called_once_with(node_id=1)
+
+    def test_hooks_property(self):
+        """Test that planner.hooks exposes the underlying hooks dict."""
+        actions_list = [("step", {"a": 1}, {"b": 1}, 1.0)]
+        planner = Planner(actions_list=actions_list)
+        hooks = planner.hooks
+        assert isinstance(hooks, dict)
+        assert "on_node_expanded" in hooks
+        assert "on_plan_found" in hooks
+
+    def test_get_search_graph_empty(self):
+        """Test that planner.get_search_graph() returns empty graph before search."""
+        actions_list = [("step", {"a": 1}, {"b": 1}, 1.0)]
+        planner = Planner(actions_list=actions_list)
+        graph = planner.get_search_graph()
+        assert graph == {
+            "nodes": {},
+            "edges": [],
+            "metadata": {
+                "expanded_count": 0,
+                "visited_count": 0,
+                "max_depth_reached": 0,
+            },
+        }
+
     def test_max_depth_limits_search(self):
         """Test that max_depth limits the depth of the search."""
         planner = Planner(
@@ -862,8 +897,8 @@ class TestTimeBudget:
 
     def test_budget_hook_registered_by_default_as_noop(self):
         planner = Planner(actions_list=[], verbose=False)
-        assert "on_budget_exhausted" in planner.hooks
-        assert planner.hooks["on_budget_exhausted"] == []
+        assert "on_budget_exhausted" in planner._hooks
+        assert planner._hooks["on_budget_exhausted"] == []
 
     def test_unknown_budget_hook_name_raises(self):
         planner = Planner(actions_list=[], verbose=False)

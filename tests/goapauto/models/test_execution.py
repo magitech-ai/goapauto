@@ -82,9 +82,9 @@ class TestPublicAPI:
         }
 
     def test_on_execution_interrupted_hook_is_registered(self, planner: Planner):
-        assert "on_execution_interrupted" in planner.hooks
+        assert "on_execution_interrupted" in planner._hooks
         # The existing hook events are unchanged (01 added on_budget_exhausted).
-        assert set(planner.hooks) == {
+        assert set(planner._hooks) == {
             "on_node_expanded",
             "on_plan_found",
             "on_search_failed",
