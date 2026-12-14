@@ -171,6 +171,28 @@ class TestConstruction:
         with pytest.raises(ValueError):
             policy.register_hook("on_replan_done", lambda decision: None)
 
+    def test_unknown_hook_event_ignored_when_not_required(self, policy: ReplanPolicy):
+        result = policy.register_hook(
+            "on_replan_done", lambda decision: None, required=False
+        )
+        assert result is False
+
+    def test_unregister_unknown_event(self, policy: ReplanPolicy):
+        result = policy.unregister_hook("on_replan_done", lambda decision: None)
+        assert result is False
+
+    def test_unregister_callback_not_registered(self, policy: ReplanPolicy):
+        result = policy.unregister_hook("on_replan", lambda decision: None)
+        assert result is False
+
+    def test_unregister_registered_callback(self, policy: ReplanPolicy):
+        def cb(decision):
+            return None
+
+        policy.register_hook("on_replan", cb)
+        result = policy.unregister_hook("on_replan", cb)
+        assert result is True
+
 
 class TestAdoption:
     def test_should_replan_before_adopt_raises(

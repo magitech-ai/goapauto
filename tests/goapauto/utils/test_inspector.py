@@ -24,6 +24,7 @@ from goapauto.models.goal_arbitrator import (
     PriorityGoalStrategy,
 )
 from goapauto.models.goap_planner import PlanExecutionError, Planner
+from goapauto.models.hooks import HooksModule
 from goapauto.models.replan import ReplanPolicy
 from goapauto.models.sensors import Sensor, SensorManager
 from goapauto.models.worldstate import WorldState
@@ -253,31 +254,31 @@ class TestAttachDetach:
 
     def test_no_planner_mutation_beyond_hook_lists(self, planner):
         insp = AgentInspector()
-        before = {k: list(v) for k, v in planner.hooks.items()}
+        before = {k: list(v) for k, v in planner._hooks.items()}
         subscribed = set(AgentInspector._ALWAYS_HOOKS) | set(
             AgentInspector._CONDITIONAL_HOOKS
         )
         insp.attach(planner)
         try:
-            for event, callbacks in planner.hooks.items():
+            for event, callbacks in planner._hooks.items():
                 expected = len(before[event]) + (1 if event in subscribed else 0)
                 assert len(callbacks) == expected
         finally:
             insp.detach()
-        after = {k: list(v) for k, v in planner.hooks.items()}
+        after = {k: list(v) for k, v in planner._hooks.items()}
         assert after == before
 
     def test_conditional_hooks_absent_are_skipped(self, planner):
         insp = AgentInspector()
-        del planner.hooks["on_budget_exhausted"]
-        del planner.hooks["on_execution_interrupted"]
+        del planner._hooks["on_budget_exhausted"]
+        del planner._hooks["on_execution_interrupted"]
         insp.attach(planner)
         try:
-            assert "on_budget_exhausted" not in planner.hooks
+            assert "on_budget_exhausted" not in planner._hooks
         finally:
             insp.detach()
         # detach must not resurrect the deleted hooks
-        assert "on_budget_exhausted" not in planner.hooks
+        assert "on_budget_exhausted" not in planner._hooks
 
     def test_detach_uses_list_replacement(self, planner, attached):
         insp = attached
@@ -285,12 +286,12 @@ class TestAttachDetach:
         planner.register_hook(
             "on_plan_found", lambda **kw: holder.setdefault("seen", []).append(kw)
         )
-        original = planner.hooks["on_plan_found"]
+        original = planner._hooks["on_plan_found"]
         insp.detach()
-        assert planner.hooks["on_plan_found"] is not original
+        assert planner._hooks["on_plan_found"] is not original
         assert not any(
             getattr(cb, "__self__", None) is insp
-            for cb in planner.hooks["on_plan_found"]
+            for cb in planner._hooks["on_plan_found"]
         )
 
     def test_detach_during_trigger_is_safe(self, planner, attached):
@@ -1976,3 +1977,72 @@ class TestCoverageEdges:
             assert "error=boom" in md
         finally:
             insp.detach()
+
+    def test_hooks_register_hook_unknown(self):
+        hm = HooksModule()
+        result = hm.register_hook("nonexistent", lambda: None, required=False)
+        assert result is False
+
+    def test_hooks_unregister_hook_unknown(self):
+        hm = HooksModule()
+        result = hm.unregister_hook("nonexistent", lambda: None)
+        assert result is False
+
+    def test_hooks_trigger_hook_unknown(self):
+        hm = HooksModule()
+        # Should not raise
+        hm.trigger_hook("nonexistent", "arg")
+
+    def test_hooks_iter(self):
+        hm = HooksModule()
+        hm.register_hook("on_plan_found", lambda: None)
+        hm.register_hook("on_search_failed", lambda: None)
+        keys = set(hm)
+        assert "on_plan_found" in keys
+        assert "on_search_failed" in keys
+
+    def test_hooks_contains(self):
+        hm = HooksModule()
+        hm.register_hook("on_plan_found", lambda: None)
+        assert "on_plan_found" in hm
+        assert "nonexistent" not in hm
+
+    def test_hooks_get_search_graph_none(self):
+        hm = HooksModule()
+        result = hm.get_search_graph()
+        assert result == {
+            "nodes": {},
+            "edges": [],
+            "metadata": {
+                "expanded_count": 0,
+                "visited_count": 0,
+                "max_depth_reached": 0,
+            },
+        }
+
+    def test_hooks_delitem(self):
+        hm = HooksModule()
+        hm.register_hook("on_plan_found", lambda: None)
+        del hm["on_plan_found"]
+        assert "on_plan_found" not in hm
+
+    def test_hooks_setitem(self):
+        hm = HooksModule()
+        hm["on_plan_found"] = [lambda: None]
+        assert "on_plan_found" in hm
+
+    def test_hooks_unregister_callback_not_found(self):
+        hm = HooksModule()
+        result = hm.unregister_hook("on_plan_found", lambda: None)
+        assert result is False
+
+    def test_hooks_unregister_callback_found(self):
+        hm = HooksModule()
+
+        def cb():
+            return None
+
+        hm.register_hook("on_plan_found", cb)
+        result = hm.unregister_hook("on_plan_found", cb)
+        assert result is True
+        assert hm.unregister_hook("on_plan_found", cb) is False

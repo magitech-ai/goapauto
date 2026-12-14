@@ -26,6 +26,7 @@ from goapauto.models.execution import (
     _drive_sync,
 )
 from goapauto.models.goal import Goal
+from goapauto.models.hooks import EdgeData, HooksModule, NodeData
 from goapauto.models.node import Node
 from goapauto.models.worldstate import WorldState
 
@@ -216,26 +217,13 @@ class Planner:
         self._logger = logger if logger is not None else logging.getLogger(__name__)
         self.cost_weights = cost_weights
 
-        # Hook system for middleware
-        self.hooks: dict[str, list[Callable[..., Any]]] = {
-            "on_node_expanded": [],
-            "on_plan_found": [],
-            "on_search_failed": [],
-            "on_budget_exhausted": [],
-            "on_action_start": [],
-            "on_action_complete": [],
-            "on_action_failed": [],
-            "on_execution_complete": [],
-            "on_execution_failed": [],
-            "on_execution_interrupted": [],
-        }
+        # Hooks and search graph module
+        self._hooks = HooksModule()
 
         self.execution_handlers: dict[str, Callable[..., Any]] = {}
 
         # Search graph tracking (for visualization/debugging)
-        self._search_graph_nodes: dict[int, dict[str, Any]] = {}
-        self._search_graph_edges: list[dict[str, Any]] = []
-        self._search_graph_max_depth: int = 0
+        # Now managed by _hooks module
 
     def _get_scalar_cost(self, action: Action) -> float:
         """Compute scalar cost from action's potentially multi-dimensional cost.
@@ -282,19 +270,37 @@ class Planner:
         if self.verbose:
             safe_print(msg, *args, **kwargs)
 
-    def register_hook(self, event: str, callback: Callable[..., Any]) -> None:
+    def register_hook(
+        self, event: str, callback: Callable[..., Any], required: bool = True
+    ) -> bool:
         """Register a callback for a specific planner event.
 
         Args:
             event: One of 'on_node_expanded', 'on_plan_found', 'on_search_failed',
                 'on_budget_exhausted', 'on_action_start', 'on_action_complete',
-                'on_action_failed', 'on_execution_complete', 'on_execution_failed'
+                'on_action_failed', 'on_execution_complete', 'on_execution_failed',
+                'on_execution_interrupted'
             callback: The function to call when the event occurs
+            required: If True (default), raise on unknown event. If False, silently
+                ignore unknown events (useful for conditional registration).
+
+        Returns:
+            True if registered, False if ignored (when required=False and event unknown).
         """
-        if event in self.hooks:
-            self.hooks[event].append(callback)
-        else:
-            raise ValueError(f"Unknown event hook: {event}")
+        return self._hooks.register_hook(event, callback, required=required)
+
+    def trigger_hook(self, event: str, *args: Any, **kwargs: Any) -> None:
+        """Trigger a hook event manually.
+
+        Args:
+            event: Event name to trigger
+            *args: Positional arguments passed to callbacks
+            **kwargs: Keyword arguments passed to callbacks
+
+        Hook errors propagate to the caller -- a broken hook fails loudly
+        instead of being silently swallowed.
+        """
+        self._hooks.trigger_hook(event, *args, **kwargs)
 
     def register_execution_handler(
         self, action_name: str, handler: Callable[..., Any]
@@ -310,6 +316,16 @@ class Planner:
         if not callable(handler):
             raise TypeError("Handler must be callable")
         self.execution_handlers[action_name] = handler
+
+    @property
+    def hooks(self) -> dict[str, list[Callable[..., Any]]]:
+        """Access to the underlying hooks dict for backward compatibility."""
+        return self._hooks.hooks
+
+    @property
+    def hooks_module(self) -> HooksModule:
+        """Access to the underlying hooks module."""
+        return self._hooks
 
     def _get_action_by_name(
         self, action_name: str, state: WorldState, goal: Goal | None = None
@@ -562,14 +578,13 @@ class Planner:
 
         return PlanExecution(self, initial_state, names, goal)
 
-    def _trigger_hook(self, event: str, *args, **kwargs) -> None:
+    def _trigger_hook(self, event: str, *args: Any, **kwargs: Any) -> None:
         """Trigger all registered callbacks for an event.
 
         Hook errors propagate to the caller -- a broken hook fails loudly
         instead of being silently swallowed.
         """
-        for callback in self.hooks.get(event, []):
-            callback(*args, **kwargs)
+        self._hooks.trigger_hook(event, *args, **kwargs)
 
     def _display_statistics(self) -> None:
         """Display planning statistics in a consistent format."""
@@ -966,21 +981,26 @@ class Planner:
                 disables the checks entirely.
         """
         # Clear previous search graph
-        self._search_graph_nodes = {}
-        self._search_graph_edges = []
-        self._search_graph_max_depth = 0
+        self._hooks._reset_graph()
 
         start_node = Node(world_state, None, goal, heuristic_fn=heuristic_fn)
         start_id = id(start_node)
-        self._search_graph_nodes[start_id] = {
-            "id": start_id,
-            "state": start_node.state.get_state(),
-            "g": start_node.g_score,
-            "h": start_node.h_score,
-            "f": start_node.f_score,
-            "parent": None,
-            "action": None,
-        }
+        graph = self._hooks._ensure_graph()
+        graph.add_node(
+            NodeData(
+                id=start_id,
+                state=start_node.state.get_state(),
+                g=start_node.g_score,
+                h=start_node.h_score,
+                f=start_node.f_score,
+                parent=None,
+                action=None,
+                depth=0,
+            )
+        )
+        graph.metadata.expanded_count = 0
+        graph.metadata.visited_count = 0
+        graph.metadata.max_depth_reached = 0
         frontier: list[tuple[float, int, Node]] = []
         # Monotonic tiebreak: entries with equal f-score expand in insertion
         # order, so repeated searches return identical plans. (id(node) was
@@ -999,6 +1019,7 @@ class Planner:
                 return [], None
             iteration += 1
             self.stats.nodes_visited += 1
+            graph.metadata.visited_count += 1
             _, _, current_node = heapq.heappop(frontier)
 
             if goal.is_satisfied(current_node.state):
@@ -1016,6 +1037,7 @@ class Planner:
                     continue
 
                 self.stats.nodes_expanded += 1
+                graph.metadata.expanded_count += 1
                 new_state = yield _ActionStep(action, current_node.state)
                 # A single slow expansion can overrun the budget on its own;
                 # the post-apply check keeps the bound meaningful there too.
@@ -1047,25 +1069,29 @@ class Planner:
 
                 # Track in search graph
                 new_id = id(new_node)
-                self._search_graph_max_depth = max(
-                    self._search_graph_max_depth, new_node.depth()
+                graph = self._hooks._ensure_graph()
+                graph.metadata.max_depth_reached = max(
+                    graph.metadata.max_depth_reached, new_node.depth()
                 )
-                self._search_graph_nodes[new_id] = {
-                    "id": new_id,
-                    "state": new_node.state.get_state(),
-                    "g": new_node.g_score,
-                    "h": new_node.h_score,
-                    "f": new_node.f_score,
-                    "parent": id(current_node),
-                    "action": action.name,
-                }
-                self._search_graph_edges.append(
-                    {
-                        "from": id(current_node),
-                        "to": new_id,
-                        "action": action.name,
-                        "cost": action_cost,
-                    }
+                graph.add_node(
+                    NodeData(
+                        id=new_id,
+                        state=new_node.state.get_state(),
+                        g=new_node.g_score,
+                        h=new_node.h_score,
+                        f=new_node.f_score,
+                        parent=id(current_node),
+                        action=action.name,
+                        depth=new_node.depth(),
+                    )
+                )
+                graph.add_edge(
+                    EdgeData(
+                        from_id=id(current_node),
+                        to_id=new_id,
+                        action=action.name,
+                        cost=action_cost,
+                    )
                 )
 
         return [], None
@@ -1162,12 +1188,4 @@ class Planner:
                 "metadata": {expanded_count, visited_count, max_depth_reached}
             }
         """
-        return {
-            "nodes": self._search_graph_nodes,
-            "edges": self._search_graph_edges,
-            "metadata": {
-                "expanded_count": self.stats.nodes_expanded,
-                "visited_count": self.stats.nodes_visited,
-                "max_depth_reached": self._search_graph_max_depth,
-            },
-        }
+        return self._hooks.get_search_graph()
